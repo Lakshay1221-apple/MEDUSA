@@ -10,31 +10,42 @@ Unlike standard task trackers or todo lists that rely on honor systems and super
 
 ## 📋 Table of Contents
 
-- [Overview & Philosophy](#-overview--philosophy)
-- [System Architecture](#-system-architecture)
-- [Core Features & Domain Engines](#-core-features--domain-engines)
-  - [1. Document Ingestion & AI Task Extraction](#1-document-ingestion--ai-task-extraction)
-  - [2. Task Lifecycle & State Machine](#2-task-lifecycle--state-machine)
-  - [3. Execution Arcs & Authoritative Daily Closure](#3-execution-arcs--authoritative-daily-closure)
-  - [4. AutoScheduler Engine](#4-autoscheduler-engine)
-  - [5. Authoritative Scoring & Immutable Ledger](#5-authoritative-scoring--immutable-ledger)
-  - [6. Streaks & Milestones](#6-streaks--milestones)
-  - [7. Deterministic Accountability & Behavioral Rules](#7-deterministic-accountability--behavioral-rules)
-  - [8. Deep Work Focus Chamber](#8-deep-work-focus-chamber)
-  - [9. Recurring Habits Engine](#9-recurring-habits-engine)
-  - [10. GitHub Commit & PR Verification](#10-github-commit--pr-verification)
-  - [11. 5-Mode GitDot Activity Heatmap](#11-5-mode-gitdot-activity-heatmap)
-  - [12. Squad Workspaces & Privacy-Preserving Leaderboards](#12-squad-workspaces--privacy-preserving-leaderboards)
-  - [13. Realtime Telemetry & WebSockets](#13-realtime-telemetry--websockets)
-- [Technology Stack](#-technology-stack)
-- [Repository Structure](#-repository-structure)
-- [Quick Start & Local Setup](#-quick-start--local-setup)
-  - [Running with Docker Compose](#running-with-docker-compose)
-  - [Manual Development Setup](#manual-development-setup)
-- [Testing & Quality Assurance](#-testing--quality-assurance)
-- [Security & Authentication Model](#-security--authentication-model)
-- [Documentation Index](#-documentation-index)
-- [Status & Roadmap](#-status--roadmap)
+- [🐍 MEDUSA — Execution Enforcement System](#-medusa--execution-enforcement-system)
+  - [📋 Table of Contents](#-table-of-contents)
+  - [🎯 Overview \& Philosophy](#-overview--philosophy)
+    - [The Problem](#the-problem)
+    - [The MEDUSA Solution](#the-medusa-solution)
+  - [🏛️ System Architecture](#️-system-architecture)
+  - [⚡ Core Features \& Domain Engines](#-core-features--domain-engines)
+    - [1. Document Ingestion \& AI Task Extraction](#1-document-ingestion--ai-task-extraction)
+    - [2. Task Lifecycle \& State Machine](#2-task-lifecycle--state-machine)
+    - [3. Execution Arcs \& Authoritative Daily Closure](#3-execution-arcs--authoritative-daily-closure)
+    - [4. AutoScheduler Engine](#4-autoscheduler-engine)
+    - [5. Authoritative Scoring \& Immutable Ledger](#5-authoritative-scoring--immutable-ledger)
+    - [6. Streaks \& Milestones](#6-streaks--milestones)
+    - [7. Deterministic Accountability \& Behavioral Rules](#7-deterministic-accountability--behavioral-rules)
+    - [8. Deep Work Focus Chamber](#8-deep-work-focus-chamber)
+    - [9. Recurring Habits Engine](#9-recurring-habits-engine)
+    - [10. GitHub Commit \& PR Verification](#10-github-commit--pr-verification)
+    - [11. 5-Mode GitDot Activity Heatmap](#11-5-mode-gitdot-activity-heatmap)
+    - [12. Squad Workspaces \& Privacy-Preserving Leaderboards](#12-squad-workspaces--privacy-preserving-leaderboards)
+    - [13. Realtime Telemetry \& WebSockets](#13-realtime-telemetry--websockets)
+  - [💻 Technology Stack](#-technology-stack)
+  - [📁 Repository Structure](#-repository-structure)
+  - [🚀 Quick Start \& Local Setup](#-quick-start--local-setup)
+    - [Running with Docker Compose](#running-with-docker-compose)
+    - [Manual Development Setup](#manual-development-setup)
+      - [Prerequisites](#prerequisites)
+      - [1. Backend Setup](#1-backend-setup)
+      - [2. Frontend Setup](#2-frontend-setup)
+  - [🧪 Testing \& Quality Assurance](#-testing--quality-assurance)
+    - [Backend Tests (Jest)](#backend-tests-jest)
+    - [Frontend Tests (Vitest)](#frontend-tests-vitest)
+    - [Production Builds](#production-builds)
+  - [🔒 Security \& Authentication Model](#-security--authentication-model)
+  - [📚 Documentation Index](#-documentation-index)
+  - [🗺️ Status \& Roadmap](#️-status--roadmap)
+  - [⚖️ License](#️-license)
 
 ---
 
@@ -56,7 +67,7 @@ MEDUSA implements an architectural separation of concerns:
 
 > *"No excuses. Just execution."*
 
----
+--- 
 
 ## 🏛️ System Architecture
 
