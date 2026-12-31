@@ -170,7 +170,13 @@ describe('MEDUSA P0 Live PostgreSQL, Concurrency, WebSocket & IDOR Verification'
       },
     });
     await prisma.userStats.create({
-      data: { user_id: userA.id, arc_id: arcA.id, current_streak: 4, longest_streak: 4 },
+      data: {
+        user_id: userA.id,
+        arc_id: arcA.id,
+        current_streak: 4,
+        longest_streak: 4,
+        last_active_date: '2026-09-01',
+      },
     });
 
     arcA2 = await prisma.arc.create({

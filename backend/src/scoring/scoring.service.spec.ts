@@ -38,14 +38,32 @@ describe('ScoringService', () => {
       expect(scoringService.calculateTaskCompletionPoints({ difficulty: 3 })).toBe(14);
       expect(scoringService.calculateTaskCompletionPoints({ difficulty: 4 })).toBe(16);
       expect(scoringService.calculateTaskCompletionPoints({ difficulty: 5 })).toBe(20);
+      // Unverified GitHub task must NOT receive +15 bonus
+      expect(
+        scoringService.calculateTaskCompletionPoints({
+          difficulty: 1,
+          verification_type: 'GITHUB_COMMIT',
+        }),
+      ).toBe(10);
+      // Habit task awards +5
+      expect(
+        scoringService.calculateTaskCompletionPoints({
+          difficulty: 1,
+          isHabit: true,
+        }),
+      ).toBe(5);
+      expect(scoringService.getGithubVerificationBonus()).toBe(15);
     });
 
-    it('should add GitHub verification bonus points', () => {
+    it('should not add GitHub verification bonus before verification', () => {
       const points = scoringService.calculateTaskCompletionPoints({
         difficulty: 1,
         verification_type: 'GITHUB_COMMIT',
       });
-      expect(points).toBe(10 + SCORING_DEFAULTS.GITHUB_VERIFICATION_POINTS);
+      expect(points).toBe(10);
+      expect(scoringService.getGithubVerificationBonus()).toBe(
+        SCORING_DEFAULTS.GITHUB_VERIFICATION_POINTS,
+      );
     });
 
     it('should return correct habit points', () => {
