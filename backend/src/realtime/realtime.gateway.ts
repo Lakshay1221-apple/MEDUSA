@@ -2,6 +2,7 @@ import {
   WebSocketGateway,
   WebSocketServer,
   SubscribeMessage,
+  OnGatewayInit,
   OnGatewayConnection,
   OnGatewayDisconnect,
   ConnectedSocket,
@@ -22,7 +23,7 @@ import { PrismaService } from '../database/prisma.service';
   namespace: 'realtime',
 })
 export class RealtimeGateway
-  implements OnGatewayConnection, OnGatewayDisconnect
+  implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect
 {
   @WebSocketServer()
   server: Server;
@@ -35,50 +36,61 @@ export class RealtimeGateway
     private readonly prisma: PrismaService,
   ) {}
 
+  afterInit(server: Server) {
+    server.use(async (client: Socket, next) => {
+      try {
+        const userId = await this.authenticateSocket(client);
+        client.data.userId = userId;
+        next();
+      } catch (err) {
+        next(new Error('Unauthorized'));
+      }
+    });
+  }
+
   async handleConnection(client: Socket) {
     try {
-      const token = this.extractToken(client);
-      if (!token) {
-        this.logger.warn(`Rejected unauthenticated WS connection: ${client.id}`);
-        client.disconnect(true);
-        return;
+      if (!client.data?.userId) {
+        client.data.userId = await this.authenticateSocket(client);
       }
-
-      const secret = this.configService.get<string>('jwt.secret');
-      if (!secret) {
-        this.logger.error('JWT secret is not configured for WebSocket authentication');
-        client.disconnect(true);
-        return;
-      }
-
-      const payload = await this.jwtService.verifyAsync<{ sub: string; email?: string }>(
-        token,
-        { secret },
-      );
-
-      if (!payload?.sub) {
-        client.disconnect(true);
-        return;
-      }
-
-      const user = await this.prisma.user.findUnique({
-        where: { id: payload.sub },
-        select: { id: true },
-      });
-
-      if (!user) {
-        this.logger.warn(`Rejected WS connection for unknown user: ${client.id}`);
-        client.disconnect(true);
-        return;
-      }
-
-      client.data.userId = user.id;
-      await client.join(`user:${user.id}`);
+      await client.join(`user:${client.data.userId}`);
       this.logger.log(`Authenticated WS client connected: ${client.id}`);
     } catch (error) {
-      this.logger.warn(`Rejected invalid WS token for ${client.id}: ${error.message}`);
+      this.logger.warn(`Rejected WS connection ${client.id}: ${error.message}`);
       client.disconnect(true);
     }
+  }
+
+  private async authenticateSocket(client: Socket): Promise<string> {
+    const token = this.extractToken(client);
+    if (!token) {
+      throw new Error('Missing authentication token');
+    }
+
+    const secret = this.configService.get<string>('jwt.secret');
+    if (!secret) {
+      throw new Error('JWT secret not configured');
+    }
+
+    const payload = await this.jwtService.verifyAsync<{ sub: string; email?: string }>(
+      token,
+      { secret },
+    );
+
+    if (!payload?.sub) {
+      throw new Error('Invalid token claims');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: { id: true },
+    });
+
+    if (!user) {
+      throw new Error('User not found');
+    }
+
+    return user.id;
   }
 
   handleDisconnect(client: Socket) {

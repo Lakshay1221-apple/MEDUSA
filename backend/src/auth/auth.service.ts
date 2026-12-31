@@ -92,12 +92,14 @@ export class AuthService {
   }
 
   /**
-   * Performs atomic refresh token rotation with reuse detection.
+   * Performs atomic refresh token rotation with persistent reuse detection.
    */
   async refresh(dto: RefreshTokenDto) {
     const tokenHash = hashToken(dto.refresh_token);
 
-    return this.prisma.$transaction(async (tx) => {
+    let reuseUserId: string | null = null;
+
+    const result = await this.prisma.$transaction(async (tx) => {
       const storedToken = await tx.refreshToken.findUnique({
         where: { token_hash: tokenHash },
         include: { user: true },
@@ -111,15 +113,8 @@ export class AuthService {
       }
 
       if (storedToken.is_revoked) {
-        // Reuse detected: revoke all active tokens for this user
-        await tx.refreshToken.updateMany({
-          where: { user_id: storedToken.user_id, is_revoked: false },
-          data: { is_revoked: true },
-        });
-        throw new UnauthorizedException({
-          code: 'INVALID_REFRESH_TOKEN',
-          message: 'Refresh token is invalid, expired, or has been revoked.',
-        });
+        reuseUserId = storedToken.user_id;
+        return null;
       }
 
       const revoked = await tx.refreshToken.updateMany({
@@ -128,10 +123,8 @@ export class AuthService {
       });
 
       if (revoked.count === 0) {
-        throw new UnauthorizedException({
-          code: 'INVALID_REFRESH_TOKEN',
-          message: 'Refresh token is invalid, expired, or has been revoked.',
-        });
+        reuseUserId = storedToken.user_id;
+        return null;
       }
 
       const tokens = await this.generateTokens(
@@ -145,6 +138,20 @@ export class AuthService {
         tokens,
       };
     });
+
+    if (reuseUserId) {
+      // Persist token-family revocation outside the transaction so it is never rolled back
+      await this.prisma.refreshToken.updateMany({
+        where: { user_id: reuseUserId, is_revoked: false },
+        data: { is_revoked: true },
+      });
+      throw new UnauthorizedException({
+        code: 'INVALID_REFRESH_TOKEN',
+        message: 'Refresh token is invalid, expired, or has been revoked.',
+      });
+    }
+
+    return result!;
   }
 
   /**
