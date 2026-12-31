@@ -98,7 +98,7 @@ export class ScoringService {
   }
 
   /**
-   * Calculates points for a completed task based on difficulty.
+   * Calculates points for a completed task based on habit status and difficulty.
    * GitHub verification bonus is awarded separately only upon actual verification.
    */
   calculateTaskCompletionPoints(task: {
@@ -106,7 +106,12 @@ export class ScoringService {
     source_document_id?: string | null;
     verification_type?: string;
     actual_minutes?: number;
+    isHabit?: boolean;
   }): number {
+    if (task.isHabit) {
+      return this.getHabitCompletionPoints();
+    }
+
     const basePoints = this.configService.get<number>(
       'scoring.scheduledPoints',
       SCORING_DEFAULTS.SCHEDULED_POINTS,

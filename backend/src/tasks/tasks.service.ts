@@ -282,7 +282,13 @@ export class TasksService {
     assertValidTaskTransition(task.status, TaskStatus.COMPLETED);
 
     const actualMinutes = dto?.actual_minutes ?? task.estimated_minutes;
-    const points = this.scoringService.calculateTaskCompletionPoints(task);
+    const isHabit = Array.isArray(task.events)
+      ? task.events.some((e: any) => e.event_type === 'HABIT_TASK_GENERATED')
+      : false;
+    const points = this.scoringService.calculateTaskCompletionPoints({
+      ...task,
+      isHabit,
+    });
 
     const { updatedTask, scoreEvent, pendingEvents } =
       await this.prisma.$transaction(async (tx) => {

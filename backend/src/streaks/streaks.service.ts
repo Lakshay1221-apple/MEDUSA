@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DOMAIN_EVENTS } from '../common/constants/events';
+import { addDaysToDateString } from '../common/utils/timezone';
 
 @Injectable()
 export class StreaksService {
@@ -72,7 +73,8 @@ export class StreaksService {
   }
 
   /**
-   * Increments streak upon successful daily closure.
+   * Increments streak upon successful daily closure, enforcing date continuity
+   * and preventing duplicate or out-of-order increments.
    */
   async recordSuccessfulDay(
     userId: string,
@@ -85,7 +87,27 @@ export class StreaksService {
         where: { arc_id: arcId },
       });
 
-      const currentStreak = (stats?.current_streak || 0) + 1;
+      // Duplicate or out-of-order day closure: do not re-increment
+      if (stats?.last_active_date && dateStr <= stats.last_active_date) {
+        return {
+          updated: stats,
+          currentStreak: stats.current_streak,
+          longestStreak: stats.longest_streak,
+          changed: false,
+        };
+      }
+
+      let currentStreak = 1;
+      if (stats?.last_active_date) {
+        const expectedNext = addDaysToDateString(stats.last_active_date, 1);
+        if (dateStr === expectedNext) {
+          currentStreak = (stats.current_streak || 0) + 1;
+        } else {
+          // Gap in days: start a fresh streak of 1
+          currentStreak = 1;
+        }
+      }
+
       const longestStreak = Math.max(stats?.longest_streak || 0, currentStreak);
 
       const updated = await db.userStats.upsert({
@@ -104,15 +126,17 @@ export class StreaksService {
         },
       });
 
-      return { updated, currentStreak, longestStreak };
+      return { updated, currentStreak, longestStreak, changed: true };
     };
 
-    const { updated, currentStreak, longestStreak } = tx
+    const { updated, currentStreak, longestStreak, changed } = tx
       ? await execute(tx)
       : await this.prisma.$transaction(execute);
 
-    const pendingEvents: Array<{ event: string; payload: Record<string, any> }> = [
-      {
+    const pendingEvents: Array<{ event: string; payload: Record<string, any> }> = [];
+
+    if (changed) {
+      pendingEvents.push({
         event: DOMAIN_EVENTS.SCORE_UPDATED,
         payload: {
           userId,
@@ -120,19 +144,19 @@ export class StreaksService {
           currentStreak,
           longestStreak,
         },
-      },
-    ];
-
-    const milestones = [3, 7, 14, 21, 30, 50, 75, 100, 150, 365];
-    if (milestones.includes(currentStreak)) {
-      pendingEvents.push({
-        event: DOMAIN_EVENTS.STREAK_MILESTONE,
-        payload: {
-          userId,
-          arcId,
-          milestone: currentStreak,
-        },
       });
+
+      const milestones = [3, 7, 14, 21, 30, 50, 75, 100, 150, 365];
+      if (milestones.includes(currentStreak)) {
+        pendingEvents.push({
+          event: DOMAIN_EVENTS.STREAK_MILESTONE,
+          payload: {
+            userId,
+            arcId,
+            milestone: currentStreak,
+          },
+        });
+      }
     }
 
     if (!tx) {

@@ -78,98 +78,132 @@ export class HabitsService {
 
   /**
    * Idempotently generates habit tasks for a specific date (YYYY-MM-DD).
-   * Ensures that repeating the call will NOT create duplicate tasks for that day.
+   * Enforces arc ownership, wraps writes in a transaction, and updates ArcDay planned counters.
    */
   async generateDailyHabitOccurrences(userId: string, arcId: string, date: string) {
-    const habits = await this.prisma.habit.findMany({
-      where: { user_id: userId, arc_id: arcId, active: true },
+    const arc = await this.prisma.arc.findUnique({
+      where: { id: arcId },
     });
+    if (!arc || arc.user_id !== userId) {
+      throw new ForbiddenException({
+        code: 'FORBIDDEN',
+        message: 'Access to this arc is forbidden',
+      });
+    }
 
     const dayOfWeek = getDayOfWeek(date); // e.g. "MON", "SAT"
     const isWeekend = dayOfWeek === 'SAT' || dayOfWeek === 'SUN';
 
-    const createdTasks = [];
-
-    for (const habit of habits) {
-      // Check if habit is eligible for this day of week
-      let isEligible = false;
-      if (habit.frequency === HabitFrequency.DAILY) {
-        isEligible = true;
-      } else if (habit.frequency === HabitFrequency.WEEKDAYS && !isWeekend) {
-        isEligible = true;
-      } else if (habit.frequency === HabitFrequency.WEEKENDS && isWeekend) {
-        isEligible = true;
-      } else if (
-        habit.frequency === HabitFrequency.CUSTOM &&
-        habit.target_days.includes(dayOfWeek)
-      ) {
-        isEligible = true;
-      }
-
-      if (!isEligible) continue;
-
-      // Idempotency check: Look for an existing task with matching title, arc, user, date, and category
-      const existingTask = await this.prisma.task.findFirst({
-        where: {
-          user_id: userId,
-          arc_id: arcId,
-          scheduled_date: date,
-          title: habit.title,
-          category_id: habit.category_id,
-        },
+    const createdTasks = await this.prisma.$transaction(async (tx) => {
+      const habits = await tx.habit.findMany({
+        where: { user_id: userId, arc_id: arcId, active: true },
       });
 
-      if (!existingTask) {
-        const task = await this.prisma.task.create({
-          data: {
+      const created = [];
+      let addedMinutes = 0;
+
+      for (const habit of habits) {
+        let isEligible = false;
+        if (habit.frequency === HabitFrequency.DAILY) {
+          isEligible = true;
+        } else if (habit.frequency === HabitFrequency.WEEKDAYS && !isWeekend) {
+          isEligible = true;
+        } else if (habit.frequency === HabitFrequency.WEEKENDS && isWeekend) {
+          isEligible = true;
+        } else if (
+          habit.frequency === HabitFrequency.CUSTOM &&
+          habit.target_days.includes(dayOfWeek)
+        ) {
+          isEligible = true;
+        }
+
+        if (!isEligible) continue;
+
+        const existingTask = await tx.task.findFirst({
+          where: {
             user_id: userId,
             arc_id: arcId,
-            title: habit.title,
-            description: habit.description || `Habit occurrence for ${habit.title}`,
-            category_id: habit.category_id,
-            estimated_minutes: habit.estimated_minutes,
-            difficulty: 1,
-            priority: 'MEDIUM',
             scheduled_date: date,
-            status: TaskStatus.PENDING,
-            origin: TaskOrigin.USER,
-            verification_type: habit.title.toLowerCase().includes('github')
-              ? 'GITHUB_COMMIT'
-              : 'MANUAL',
-            verification_status: VerificationStatus.UNVERIFIED,
+            title: habit.title,
+            category_id: habit.category_id,
           },
         });
 
-        // Create revision v1
-        await this.prisma.taskRevision.create({
-          data: {
-            task_id: task.id,
-            version: 1,
-            title: task.title,
-            description: task.description,
-            category_id: task.category_id,
-            estimated_minutes: task.estimated_minutes,
-            difficulty: task.difficulty,
-            priority: task.priority,
-            changed_by: 'SYSTEM',
-            change_summary: 'Generated from recurring habit template',
-          },
-        });
+        if (!existingTask) {
+          const task = await tx.task.create({
+            data: {
+              user_id: userId,
+              arc_id: arcId,
+              title: habit.title,
+              description: habit.description || `Habit occurrence for ${habit.title}`,
+              category_id: habit.category_id,
+              estimated_minutes: habit.estimated_minutes,
+              difficulty: 1,
+              priority: 'MEDIUM',
+              scheduled_date: date,
+              status: TaskStatus.PENDING,
+              origin: TaskOrigin.USER,
+              verification_type: habit.title.toLowerCase().includes('github')
+                ? 'GITHUB_COMMIT'
+                : 'MANUAL',
+              verification_status: VerificationStatus.UNVERIFIED,
+            },
+          });
 
-        await this.prisma.taskEvent.create({
-          data: {
-            task_id: task.id,
-            user_id: userId,
-            from_status: null,
-            to_status: TaskStatus.PENDING,
-            event_type: 'HABIT_TASK_GENERATED',
-            actor: 'SYSTEM',
-          },
-        });
+          await tx.taskRevision.create({
+            data: {
+              task_id: task.id,
+              version: 1,
+              title: task.title,
+              description: task.description,
+              category_id: task.category_id,
+              estimated_minutes: task.estimated_minutes,
+              difficulty: task.difficulty,
+              priority: task.priority,
+              changed_by: 'SYSTEM',
+              change_summary: 'Generated from recurring habit template',
+            },
+          });
 
-        createdTasks.push(task);
+          await tx.taskEvent.create({
+            data: {
+              task_id: task.id,
+              user_id: userId,
+              from_status: null,
+              to_status: TaskStatus.PENDING,
+              event_type: 'HABIT_TASK_GENERATED',
+              actor: 'SYSTEM',
+            },
+          });
+
+          created.push(task);
+          addedMinutes += habit.estimated_minutes;
+        }
       }
-    }
+
+      if (created.length > 0) {
+        await tx.arcDay.upsert({
+          where: {
+            arc_id_date: {
+              arc_id: arcId,
+              date,
+            },
+          },
+          create: {
+            arc_id: arcId,
+            date,
+            planned_tasks: created.length,
+            planned_minutes: addedMinutes,
+          },
+          update: {
+            planned_tasks: { increment: created.length },
+            planned_minutes: { increment: addedMinutes },
+          },
+        });
+      }
+
+      return created;
+    });
 
     return {
       date,
