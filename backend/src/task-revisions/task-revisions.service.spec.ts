@@ -1,3 +1,4 @@
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { TaskRevisionsService } from './task-revisions.service';
 import { ChangeActor, TaskPriority } from '@prisma/client';
 
@@ -63,5 +64,31 @@ describe('TaskRevisionsService', () => {
       data: expect.objectContaining({ current_revision_id: 'rev-2', user_modified: true }),
     });
     expect(rev.version).toBe(2);
+  });
+
+  describe('getRevisionHistory (IDOR protection)', () => {
+    it('should allow owner to retrieve task revision history', async () => {
+      mockPrisma.task.findUnique.mockResolvedValue({ id: 'task-1', user_id: 'user-a' });
+      mockPrisma.taskRevision.findMany.mockResolvedValue([{ id: 'rev-1', version: 1 }]);
+
+      const res = await taskRevisionsService.getRevisionHistory('user-a', 'task-1');
+      expect(res).toHaveLength(1);
+    });
+
+    it('should reject another user with ForbiddenException', async () => {
+      mockPrisma.task.findUnique.mockResolvedValue({ id: 'task-1', user_id: 'user-a' });
+
+      await expect(
+        taskRevisionsService.getRevisionHistory('user-b', 'task-1'),
+      ).rejects.toThrow(ForbiddenException);
+    });
+
+    it('should throw NotFoundException for non-existent task', async () => {
+      mockPrisma.task.findUnique.mockResolvedValue(null);
+
+      await expect(
+        taskRevisionsService.getRevisionHistory('user-a', 'missing-task'),
+      ).rejects.toThrow(NotFoundException);
+    });
   });
 });

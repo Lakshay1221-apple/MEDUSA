@@ -47,12 +47,19 @@ describe('MEDUSA Critical Flows End-to-End Audit Suite', () => {
   });
 
   beforeEach(() => {
+    jest.spyOn(prisma, '$transaction').mockImplementation(async (cb: any) => cb(prisma));
     jest.spyOn(prisma.taskRevision, 'findFirst').mockResolvedValue(null as any);
     jest.spyOn(prisma.taskRevision, 'create').mockResolvedValue({ id: 'mock-rev', version: 1 } as any);
     jest.spyOn(prisma.taskRevision, 'findMany').mockResolvedValue([]);
     jest.spyOn(prisma.taskEvent, 'create').mockResolvedValue({ id: 'mock-te' } as any);
     jest.spyOn(prisma.scoreEvent, 'create').mockResolvedValue({ id: 'mock-se', delta: 10 } as any);
-    jest.spyOn(prisma.arcDay, 'upsert').mockResolvedValue({ id: 'mock-ad' } as any);
+    jest.spyOn(prisma.arcDay, 'upsert').mockResolvedValue({ id: 'mock-ad', status: 'OPEN' } as any);
+    jest.spyOn(prisma.arcDay, 'updateMany').mockResolvedValue({ count: 1 } as any);
+    jest.spyOn(prisma.arcDay, 'update').mockResolvedValue({ id: 'mock-ad', status: 'CLOSED' } as any);
+    jest.spyOn(prisma.task, 'updateMany').mockResolvedValue({ count: 1 } as any);
+    jest.spyOn(prisma.task, 'deleteMany').mockResolvedValue({ count: 0 } as any);
+    jest.spyOn(prisma.documentChunk, 'deleteMany').mockResolvedValue({ count: 0 } as any);
+    jest.spyOn(prisma.documentSection, 'deleteMany').mockResolvedValue({ count: 0 } as any);
     jest.spyOn(prisma.userStats, 'upsert').mockResolvedValue({ current_score: 10, current_streak: 1, longest_streak: 1 } as any);
     jest.spyOn(prisma.userStats, 'update').mockResolvedValue({} as any);
     jest.spyOn(prisma.userStats, 'findUnique').mockResolvedValue({ current_score: 10, current_streak: 1, longest_streak: 1 } as any);
