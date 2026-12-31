@@ -8,6 +8,7 @@ import { PrismaService } from '../database/prisma.service';
 import { ScoringService } from '../scoring/scoring.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DOMAIN_EVENTS } from '../common/constants/events';
+import { getLocalDateString } from '../common/utils/timezone';
 import { StartFocusDto, CompleteFocusDto } from './dto/start-focus.dto';
 import { FocusStatus } from '@prisma/client';
 
@@ -56,85 +57,151 @@ export class FocusService {
   async completeFocusSession(
     userId: string,
     sessionId: string,
-    dto?: CompleteFocusDto,
+    _dto?: CompleteFocusDto,
   ) {
-    const session = await this.prisma.focusSession.findUnique({
-      where: { id: sessionId },
-      include: { task: true },
-    });
-
-    if (!session || session.user_id !== userId) {
-      throw new NotFoundException({
-        code: 'FOCUS_SESSION_NOT_FOUND',
-        message: 'Focus session not found',
-      });
-    }
-
-    if (session.status !== FocusStatus.ACTIVE) {
-      throw new BadRequestException({
-        code: 'FOCUS_SESSION_ALREADY_RESOLVED',
-        message: `Focus session is already in status ${session.status}`,
-      });
-    }
-
     const endedAt = new Date();
-    const calculatedDurationSeconds = Math.round(
-      (endedAt.getTime() - session.started_at.getTime()) / 1000,
-    );
-    const durationSeconds = dto?.duration_seconds ?? calculatedDurationSeconds;
-    const durationMinutes = Math.round(durationSeconds / 60);
 
-    const updated = await this.prisma.focusSession.update({
-      where: { id: sessionId },
-      data: {
-        status: FocusStatus.COMPLETED,
-        ended_at: endedAt,
-        duration_seconds: durationSeconds,
-      },
-      include: { task: true },
-    });
-
-    // If session was associated with an Arc / Task, update ArcDay deep work minutes and apply score points
-    if (session.task?.arc_id) {
-      const arcId = session.task.arc_id;
-      const points = this.scoringService.calculateDeepWorkPoints(durationMinutes);
-
-      if (points > 0) {
-        await this.scoringService.applyScoreDelta({
-          userId,
-          arcId,
-          delta: points,
-          reason: `Deep work focus session: ${durationMinutes} minutes`,
+    const { updated, durationMinutes, pendingEvents } =
+      await this.prisma.$transaction(async (tx) => {
+        const session = await tx.focusSession.findUnique({
+          where: { id: sessionId },
+          include: { task: true },
         });
-      }
 
-      // Update UserStats
-      await this.prisma.userStats.update({
-        where: { arc_id: arcId },
-        data: {
-          total_deep_work_minutes: { increment: durationMinutes },
-        },
+        if (!session || session.user_id !== userId) {
+          throw new NotFoundException({
+            code: 'FOCUS_SESSION_NOT_FOUND',
+            message: 'Focus session not found',
+          });
+        }
+
+        if (session.status !== FocusStatus.ACTIVE) {
+          throw new BadRequestException({
+            code: 'FOCUS_SESSION_ALREADY_RESOLVED',
+            message: `Focus session is already in status ${session.status}`,
+          });
+        }
+
+        // Server-authoritative elapsed duration (never trust client duration_seconds)
+        const durationSeconds = Math.max(
+          0,
+          Math.floor((endedAt.getTime() - session.started_at.getTime()) / 1000),
+        );
+        const mins = Math.floor(durationSeconds / 60);
+
+        const claimed = await tx.focusSession.updateMany({
+          where: {
+            id: sessionId,
+            user_id: userId,
+            status: FocusStatus.ACTIVE,
+          },
+          data: {
+            status: FocusStatus.COMPLETED,
+            ended_at: endedAt,
+            duration_seconds: durationSeconds,
+          },
+        });
+
+        if (claimed.count === 0) {
+          throw new BadRequestException({
+            code: 'FOCUS_SESSION_ALREADY_RESOLVED',
+            message: 'Focus session has already been resolved.',
+          });
+        }
+
+        const completedSession = await tx.focusSession.update({
+          where: { id: sessionId },
+          data: {},
+          include: { task: true },
+        });
+
+        // Resolve target Arc (task-linked or user's active arc for standalone sessions)
+        let targetArcId = session.task?.arc_id || null;
+        let targetTimezone = 'UTC';
+
+        if (targetArcId) {
+          const arc = await tx.arc.findUnique({
+            where: { id: targetArcId },
+            select: { id: true, timezone: true },
+          });
+          if (arc) targetTimezone = arc.timezone;
+        } else {
+          const activeArc = await tx.arc.findFirst({
+            where: { user_id: userId, status: 'ACTIVE' },
+            orderBy: { created_at: 'desc' },
+            select: { id: true, timezone: true },
+          });
+          if (activeArc) {
+            targetArcId = activeArc.id;
+            targetTimezone = activeArc.timezone;
+          }
+        }
+
+        const txEvents: Array<{ event: string; payload: Record<string, any> }> = [];
+
+        if (targetArcId && mins > 0) {
+          const points = this.scoringService.calculateDeepWorkPoints(mins);
+
+          if (points > 0) {
+            const scoreRes = await this.scoringService.applyScoreDelta(
+              {
+                userId,
+                arcId: targetArcId,
+                delta: points,
+                reason: `Deep work focus session: ${mins} minutes`,
+              },
+              tx,
+            );
+            if (scoreRes?.pendingEvents) {
+              txEvents.push(...scoreRes.pendingEvents);
+            }
+          }
+
+          await tx.userStats.upsert({
+            where: { arc_id: targetArcId },
+            create: {
+              user_id: userId,
+              arc_id: targetArcId,
+              total_deep_work_minutes: mins,
+            },
+            update: {
+              total_deep_work_minutes: { increment: mins },
+            },
+          });
+
+          const targetDate =
+            session.task?.scheduled_date ||
+            getLocalDateString(endedAt, targetTimezone);
+
+          await tx.arcDay.upsert({
+            where: {
+              arc_id_date: {
+                arc_id: targetArcId,
+                date: targetDate,
+              },
+            },
+            create: {
+              arc_id: targetArcId,
+              date: targetDate,
+              deep_work_minutes: mins,
+              score_delta: points,
+            },
+            update: {
+              deep_work_minutes: { increment: mins },
+              ...(points > 0 ? { score_delta: { increment: points } } : {}),
+            },
+          });
+        }
+
+        return {
+          updated: completedSession,
+          durationMinutes: mins,
+          pendingEvents: txEvents,
+        };
       });
 
-      // Update ArcDay deep work if scheduled date
-      if (session.task.scheduled_date) {
-        await this.prisma.arcDay.upsert({
-          where: {
-            arc_id_date: {
-              arc_id: arcId,
-              date: session.task.scheduled_date,
-            },
-          },
-          create: {
-            arc_id: arcId,
-            date: session.task.scheduled_date,
-            deep_work_minutes: durationMinutes,
-          },
-          update: {
-            deep_work_minutes: { increment: durationMinutes },
-          },
-        });
-      }
+    for (const evt of pendingEvents) {
+      this.eventEmitter.emit(evt.event, evt.payload);
     }
 
     this.eventEmitter.emit(DOMAIN_EVENTS.FOCUS_COMPLETED, {
@@ -155,6 +222,13 @@ export class FocusService {
       throw new NotFoundException({
         code: 'FOCUS_SESSION_NOT_FOUND',
         message: 'Focus session not found',
+      });
+    }
+
+    if (session.status !== FocusStatus.ACTIVE) {
+      throw new BadRequestException({
+        code: 'FOCUS_SESSION_ALREADY_RESOLVED',
+        message: `Focus session is already in status ${session.status}`,
       });
     }
 

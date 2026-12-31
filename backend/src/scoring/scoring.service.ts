@@ -98,7 +98,8 @@ export class ScoringService {
   }
 
   /**
-   * Calculates points for a completed task based on origin, habit status, and difficulty.
+   * Calculates points for a completed task based on difficulty.
+   * GitHub verification bonus is awarded separately only upon actual verification.
    */
   calculateTaskCompletionPoints(task: {
     difficulty?: number;
@@ -115,17 +116,17 @@ export class ScoringService {
     const multiplier =
       SCORING_DEFAULTS.DIFFICULTY_MULTIPLIER_MAP[difficulty] || 1.0;
 
-    let points = Math.round(basePoints * multiplier);
+    return Math.round(basePoints * multiplier);
+  }
 
-    if (task.verification_type && task.verification_type !== 'MANUAL') {
-      const verificationBonus = this.configService.get<number>(
-        'scoring.githubVerificationPoints',
-        SCORING_DEFAULTS.GITHUB_VERIFICATION_POINTS,
-      );
-      points += verificationBonus;
-    }
-
-    return points;
+  /**
+   * Returns bonus points for a verified GitHub delivery.
+   */
+  getGithubVerificationBonus(): number {
+    return this.configService.get<number>(
+      'scoring.githubVerificationPoints',
+      SCORING_DEFAULTS.GITHUB_VERIFICATION_POINTS,
+    );
   }
 
   /**

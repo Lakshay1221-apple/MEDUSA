@@ -117,18 +117,70 @@ export class GithubService {
           await this.tasksService.completeTask(userId, task.id);
         }
 
-        await this.prisma.task.update({
-          where: { id: task.id },
-          data: { verification_status: VerificationStatus.VERIFIED },
-        });
+        const { claimed, pendingEvents } = await this.prisma.$transaction(
+          async (tx) => {
+            const updated = await tx.task.updateMany({
+              where: {
+                id: task.id,
+                user_id: userId,
+                verification_status: { not: VerificationStatus.VERIFIED },
+              },
+              data: { verification_status: VerificationStatus.VERIFIED },
+            });
 
-        this.eventEmitter.emit(DOMAIN_EVENTS.GITHUB_VERIFIED, {
-          userId,
-          arcId,
-          taskId: task.id,
-        });
+            const txEvents: Array<{ event: string; payload: Record<string, any> }> = [];
 
-        verifiedTasks.push(task.id);
+            if (updated.count > 0) {
+              const bonus = this.scoringService.getGithubVerificationBonus();
+              const scoreRes = await this.scoringService.applyScoreDelta(
+                {
+                  userId,
+                  arcId,
+                  delta: bonus,
+                  reason: `GitHub verified delivery: ${task.title}`,
+                },
+                tx,
+              );
+              if (scoreRes?.pendingEvents) {
+                txEvents.push(...scoreRes.pendingEvents);
+              }
+
+              if (task.scheduled_date) {
+                await tx.arcDay.upsert({
+                  where: {
+                    arc_id_date: {
+                      arc_id: arcId,
+                      date: task.scheduled_date,
+                    },
+                  },
+                  create: {
+                    arc_id: arcId,
+                    date: task.scheduled_date,
+                    score_delta: bonus,
+                  },
+                  update: {
+                    score_delta: { increment: bonus },
+                  },
+                });
+              }
+            }
+
+            return { claimed: updated.count > 0, pendingEvents: txEvents };
+          },
+        );
+
+        for (const evt of pendingEvents) {
+          this.eventEmitter.emit(evt.event, evt.payload);
+        }
+
+        if (claimed) {
+          this.eventEmitter.emit(DOMAIN_EVENTS.GITHUB_VERIFIED, {
+            userId,
+            arcId,
+            taskId: task.id,
+          });
+          verifiedTasks.push(task.id);
+        }
       } else {
         // Reconciliation: If user manually completed task but no GitHub activity found
         if (task.status === TaskStatus.COMPLETED && task.verification_status !== VerificationStatus.UNVERIFIED) {
