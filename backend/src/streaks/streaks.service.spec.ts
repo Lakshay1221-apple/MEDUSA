@@ -41,8 +41,12 @@ describe('StreaksService', () => {
   });
 
   describe('recordSuccessfulDay', () => {
-    it('should increment current streak and update longest streak if current exceeds it', async () => {
-      mockPrisma.userStats.findUnique.mockResolvedValue({ current_streak: 6, longest_streak: 6 });
+    it('should increment current streak and update longest streak if current exceeds it on consecutive day', async () => {
+      mockPrisma.userStats.findUnique.mockResolvedValue({
+        current_streak: 6,
+        longest_streak: 6,
+        last_active_date: '2026-09-01',
+      });
       mockPrisma.userStats.upsert.mockResolvedValue({ current_streak: 7, longest_streak: 7 });
 
       const res = await streaksService.recordSuccessfulDay('user-1', 'arc-1', '2026-09-02');
@@ -60,7 +64,11 @@ describe('StreaksService', () => {
     });
 
     it('should preserve longest streak when current streak is lower', async () => {
-      mockPrisma.userStats.findUnique.mockResolvedValue({ current_streak: 2, longest_streak: 15 });
+      mockPrisma.userStats.findUnique.mockResolvedValue({
+        current_streak: 2,
+        longest_streak: 15,
+        last_active_date: '2026-09-01',
+      });
       mockPrisma.userStats.upsert.mockResolvedValue({ current_streak: 3, longest_streak: 15 });
 
       await streaksService.recordSuccessfulDay('user-1', 'arc-1', '2026-09-02');
@@ -70,6 +78,39 @@ describe('StreaksService', () => {
         create: expect.objectContaining({ current_streak: 1 }),
         update: expect.objectContaining({ current_streak: 3, longest_streak: 15 }),
       });
+    });
+
+    it('should not increment streak on duplicate or out-of-order day closure', async () => {
+      mockPrisma.userStats.findUnique.mockResolvedValue({
+        current_streak: 5,
+        longest_streak: 10,
+        last_active_date: '2026-09-05',
+      });
+
+      const dup = await streaksService.recordSuccessfulDay('user-1', 'arc-1', '2026-09-05');
+      expect(dup.current_streak).toBe(5);
+      expect(mockPrisma.userStats.upsert).not.toHaveBeenCalled();
+
+      const outOfOrder = await streaksService.recordSuccessfulDay('user-1', 'arc-1', '2026-09-03');
+      expect(outOfOrder.current_streak).toBe(5);
+      expect(mockPrisma.userStats.upsert).not.toHaveBeenCalled();
+    });
+
+    it('should reset streak to 1 when a day gap occurred before closure', async () => {
+      mockPrisma.userStats.findUnique.mockResolvedValue({
+        current_streak: 5,
+        longest_streak: 10,
+        last_active_date: '2026-09-01',
+      });
+      mockPrisma.userStats.upsert.mockResolvedValue({ current_streak: 1, longest_streak: 10 });
+
+      await streaksService.recordSuccessfulDay('user-1', 'arc-1', '2026-09-04');
+
+      expect(mockPrisma.userStats.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          update: expect.objectContaining({ current_streak: 1, longest_streak: 10 }),
+        }),
+      );
     });
   });
 });

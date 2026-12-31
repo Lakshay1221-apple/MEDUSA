@@ -61,12 +61,13 @@ export class TaskRevisionsService {
       },
     });
 
-    // Update current_revision_id on the task
+    // Only mark user_modified on intentional edits (v2+), not initial creation
     await db.task.update({
       where: { id: taskId },
       data: {
         current_revision_id: revision.id,
-        user_modified: changedBy === ChangeActor.USER ? true : undefined,
+        user_modified:
+          changedBy === ChangeActor.USER && nextVersion > 1 ? true : undefined,
       },
     });
 

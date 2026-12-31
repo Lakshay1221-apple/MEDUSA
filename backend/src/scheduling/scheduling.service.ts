@@ -12,7 +12,8 @@ import {
   SchedulerArcInput,
   SchedulerTaskInput,
 } from './auto-scheduler.engine';
-import { SchedulePlanStatus, TaskStatus } from '@prisma/client';
+import { SchedulePlanStatus, TaskStatus, HabitFrequency } from '@prisma/client';
+import { getDateRangeArray, getDayOfWeek } from '../common/utils/timezone';
 
 @Injectable()
 export class SchedulingService {
@@ -73,15 +74,42 @@ export class SchedulingService {
       dependsOnTaskIds: t.dependencies.map((d) => d.depends_on_task_id),
     }));
 
-    // Daily commitments from recurring habits
-    const dailyHabitMinutes = arc.habits.reduce(
-      (sum, h) => sum + h.estimated_minutes,
-      0,
-    );
+    // Reserve daily habit minutes without double-counting already-generated habit tasks
     const existingCommitments: Record<string, number> = {};
-    // Reserve habit minutes for every day
+    const arcDates = getDateRangeArray(startDateStr, endDateStr);
+    const activeHabits = arc.habits || [];
 
-    const placements = AutoSchedulerEngine.schedule(
+    for (const d of arcDates) {
+      const dow = getDayOfWeek(d);
+      const isWeekend = dow === 'SAT' || dow === 'SUN';
+      let reserved = 0;
+
+      for (const h of activeHabits) {
+        const eligible =
+          h.frequency === HabitFrequency.DAILY ||
+          (h.frequency === HabitFrequency.WEEKDAYS && !isWeekend) ||
+          (h.frequency === HabitFrequency.WEEKENDS && isWeekend) ||
+          (h.frequency === HabitFrequency.CUSTOM && h.target_days.includes(dow));
+
+        if (!eligible) continue;
+
+        const alreadyExists = tasks.some(
+          (t) =>
+            t.scheduled_date === d &&
+            t.title === h.title &&
+            t.category_id === h.category_id,
+        );
+        if (!alreadyExists) {
+          reserved += h.estimated_minutes;
+        }
+      }
+
+      if (reserved > 0) {
+        existingCommitments[d] = reserved;
+      }
+    }
+
+    const { placements, unscheduled } = AutoSchedulerEngine.scheduleWithDiagnostics(
       arcInput,
       taskInputs,
       existingCommitments,
@@ -92,7 +120,7 @@ export class SchedulingService {
       data: {
         arc_id: arc.id,
         status: SchedulePlanStatus.DRAFT,
-        algorithm_version: '1.0.0',
+        algorithm_version: '1.1.0',
         items: {
           create: placements.map((p) => ({
             task_id: p.taskId,
@@ -108,7 +136,7 @@ export class SchedulingService {
       },
     });
 
-    return plan;
+    return Object.assign(plan, { unscheduled });
   }
 
   /**
@@ -135,23 +163,53 @@ export class SchedulingService {
     }
 
     return this.prisma.$transaction(async (tx) => {
-      // Mark prior plans as SUPERSEDED
+      // Atomic claim to prevent concurrent double-acceptance
+      const claimed = await tx.schedulePlan.updateMany({
+        where: { id: planId, status: SchedulePlanStatus.DRAFT },
+        data: { status: SchedulePlanStatus.ACCEPTED },
+      });
+
+      if (claimed.count === 0) {
+        return tx.schedulePlan.findUnique({
+          where: { id: planId },
+          include: { items: { include: { task: true } } },
+        });
+      }
+
+      // Mark prior accepted plans as SUPERSEDED
       await tx.schedulePlan.updateMany({
         where: {
           arc_id: plan.arc_id,
+          id: { not: planId },
           status: SchedulePlanStatus.ACCEPTED,
         },
         data: { status: SchedulePlanStatus.SUPERSEDED },
       });
 
-      // Mark this plan as ACCEPTED
-      await tx.schedulePlan.update({
-        where: { id: planId },
-        data: { status: SchedulePlanStatus.ACCEPTED },
-      });
-
-      // Apply scheduled dates to tasks
+      // Apply scheduled dates to tasks and keep ArcDay planned counters accurate
       for (const item of plan.items) {
+        const existingTask = await tx.task.findUnique({
+          where: { id: item.task_id },
+        });
+        if (!existingTask) continue;
+
+        const wasPlannedOnOldDate =
+          existingTask.scheduled_date && existingTask.status !== TaskStatus.BACKLOG;
+
+        if (wasPlannedOnOldDate && existingTask.scheduled_date !== item.date) {
+          await tx.arcDay.updateMany({
+            where: {
+              arc_id: plan.arc_id,
+              date: existingTask.scheduled_date!,
+              planned_tasks: { gt: 0 },
+            },
+            data: {
+              planned_tasks: { decrement: 1 },
+              planned_minutes: { decrement: existingTask.estimated_minutes },
+            },
+          });
+        }
+
         await tx.task.update({
           where: { id: item.task_id },
           data: {
@@ -161,6 +219,27 @@ export class SchedulingService {
             status: TaskStatus.PENDING,
           },
         });
+
+        if (!wasPlannedOnOldDate || existingTask.scheduled_date !== item.date) {
+          await tx.arcDay.upsert({
+            where: {
+              arc_id_date: {
+                arc_id: plan.arc_id,
+                date: item.date,
+              },
+            },
+            create: {
+              arc_id: plan.arc_id,
+              date: item.date,
+              planned_tasks: 1,
+              planned_minutes: existingTask.estimated_minutes,
+            },
+            update: {
+              planned_tasks: { increment: 1 },
+              planned_minutes: { increment: existingTask.estimated_minutes },
+            },
+          });
+        }
       }
 
       return tx.schedulePlan.findUnique({

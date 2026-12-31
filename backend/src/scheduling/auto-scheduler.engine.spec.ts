@@ -119,4 +119,40 @@ describe('AutoSchedulerEngine', () => {
 
     expect(pinned.date).toBe('2026-09-04');
   });
+
+  it('should enforce weekly capacity and not overflow daily capacity or deadlines', () => {
+    const tightArc: SchedulerArcInput = {
+      id: 'arc-tight',
+      startDate: '2026-09-01',
+      endDate: '2026-09-04',
+      dailyCapacityMinutes: 120,
+      weeklyCapacityMinutes: 200,
+      blackoutDates: [],
+    };
+    const tasks: SchedulerTaskInput[] = [
+      {
+        id: 't1',
+        title: 'Task 1',
+        estimatedMinutes: 120,
+        difficulty: 1,
+        priority: 'HIGH',
+        categoryId: 'cat-1',
+        dependsOnTaskIds: [],
+      },
+      {
+        id: 't2',
+        title: 'Task 2',
+        estimatedMinutes: 120, // Exceeds remaining weekly capacity (80m left)
+        difficulty: 1,
+        priority: 'MEDIUM',
+        categoryId: 'cat-1',
+        dependsOnTaskIds: [],
+      },
+    ];
+
+    const result = AutoSchedulerEngine.scheduleWithDiagnostics(tightArc, tasks);
+    expect(result.placements).toHaveLength(1);
+    expect(result.unscheduled).toHaveLength(1);
+    expect(result.unscheduled[0].taskId).toBe('t2');
+  });
 });

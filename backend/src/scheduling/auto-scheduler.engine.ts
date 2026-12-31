@@ -30,43 +30,88 @@ export interface ScheduledPlacement {
   reason: string;
 }
 
+export interface UnscheduledTaskInfo {
+  taskId: string;
+  reason: string;
+}
+
+export interface ScheduleResult {
+  placements: ScheduledPlacement[];
+  unscheduled: UnscheduledTaskInfo[];
+}
+
 export class AutoSchedulerEngine {
   /**
-   * Generates a schedule plan mapping tasks to available dates within capacity and constraints.
+   * Generates a schedule plan mapping tasks to available dates within daily/weekly capacity and deadlines.
    */
   static schedule(
     arc: SchedulerArcInput,
     tasks: SchedulerTaskInput[],
     existingDailyCommitments: Record<string, number> = {},
   ): ScheduledPlacement[] {
+    return this.scheduleWithDiagnostics(arc, tasks, existingDailyCommitments).placements;
+  }
+
+  /**
+   * Generates a schedule plan with explicit diagnostics for any unscheduled tasks.
+   */
+  static scheduleWithDiagnostics(
+    arc: SchedulerArcInput,
+    tasks: SchedulerTaskInput[],
+    existingDailyCommitments: Record<string, number> = {},
+  ): ScheduleResult {
     const dates = getDateRangeArray(arc.startDate, arc.endDate);
     const availableDates = dates.filter((d) => !arc.blackoutDates.includes(d));
 
     if (availableDates.length === 0) {
-      return [];
+      return {
+        placements: [],
+        unscheduled: tasks.map((t) => ({
+          taskId: t.id,
+          reason: 'No available dates in Arc range',
+        })),
+      };
     }
 
-    // Map daily remaining capacity
     const dailyRemainingCapacity: Record<string, number> = {};
-    for (const d of availableDates) {
+    const weeklyRemainingCapacity: Record<string, number> = {};
+
+    for (const d of dates) {
+      const weekKey = this.getWeekKey(d);
+      if (weeklyRemainingCapacity[weekKey] === undefined) {
+        weeklyRemainingCapacity[weekKey] = arc.weeklyCapacityMinutes;
+      }
       const alreadyCommitted = existingDailyCommitments[d] || 0;
-      dailyRemainingCapacity[d] = Math.max(0, arc.dailyCapacityMinutes - alreadyCommitted);
+      weeklyRemainingCapacity[weekKey] = Math.max(
+        0,
+        weeklyRemainingCapacity[weekKey] - alreadyCommitted,
+      );
+      if (availableDates.includes(d)) {
+        dailyRemainingCapacity[d] = Math.max(0, arc.dailyCapacityMinutes - alreadyCommitted);
+      }
     }
 
     const placements: ScheduledPlacement[] = [];
+    const unscheduled: UnscheduledTaskInfo[] = [];
     const scheduledTaskDates = new Map<string, string>();
 
-    // 1. Separate pinned/overridden tasks from unplaced tasks
     const pinnedTasks = tasks.filter((t) => t.isPinned && t.scheduledDate);
     const unplacedTasks = tasks.filter((t) => !(t.isPinned && t.scheduledDate));
 
-    // Place pinned tasks first
+    // Place pinned tasks first (respecting their explicit dates)
     for (const pt of pinnedTasks) {
       const targetDate = pt.scheduledDate!;
+      const weekKey = this.getWeekKey(targetDate);
       if (dailyRemainingCapacity[targetDate] !== undefined) {
         dailyRemainingCapacity[targetDate] = Math.max(
           0,
           dailyRemainingCapacity[targetDate] - pt.estimatedMinutes,
+        );
+      }
+      if (weeklyRemainingCapacity[weekKey] !== undefined) {
+        weeklyRemainingCapacity[weekKey] = Math.max(
+          0,
+          weeklyRemainingCapacity[weekKey] - pt.estimatedMinutes,
         );
       }
       scheduledTaskDates.set(pt.id, targetDate);
@@ -77,33 +122,22 @@ export class AutoSchedulerEngine {
       });
     }
 
-    // 2. Topological sort on unplaced tasks considering dependencies
+    // Priority-aware topological sort (dependencies always precede dependents)
     const sortedTasks = this.topologicalSort(unplacedTasks);
 
-    // Priority rank mapping
-    const priorityWeights: Record<string, number> = {
-      CRITICAL: 4,
-      HIGH: 3,
-      MEDIUM: 2,
-      LOW: 1,
-    };
-
-    // Sort by priority and deadline
-    sortedTasks.sort((a, b) => {
-      // If one has a deadline and other doesn't, deadline comes earlier
-      if (a.deadline && !b.deadline) return -1;
-      if (!a.deadline && b.deadline) return 1;
-      if (a.deadline && b.deadline && a.deadline !== b.deadline) {
-        return a.deadline.localeCompare(b.deadline);
-      }
-      const weightA = priorityWeights[a.priority] || 2;
-      const weightB = priorityWeights[b.priority] || 2;
-      return weightB - weightA;
-    });
-
-    // 3. Greedy bin-packing into dates
     for (const task of sortedTasks) {
-      // Find earliest date allowed by dependencies
+      // Check if any in-scope dependency was unscheduled
+      const unplacedDep = task.dependsOnTaskIds.find(
+        (depId) => unplacedTasks.some((u) => u.id === depId) && !scheduledTaskDates.has(depId),
+      );
+      if (unplacedDep) {
+        unscheduled.push({
+          taskId: task.id,
+          reason: `Blocked by unscheduled dependency ${unplacedDep}`,
+        });
+        continue;
+      }
+
       let minDate = availableDates[0];
       for (const depId of task.dependsOnTaskIds) {
         const depDate = scheduledTaskDates.get(depId);
@@ -112,80 +146,116 @@ export class AutoSchedulerEngine {
         }
       }
 
-      // Find best date on or after minDate before deadline
+      const deadlineDate = task.deadline ? task.deadline.split('T')[0] : null;
       let placed = false;
+
       for (const date of availableDates) {
         if (date < minDate) continue;
+        if (deadlineDate && date > deadlineDate) break;
 
-        // Check deadline constraint
-        if (task.deadline) {
-          const deadlineDate = task.deadline.split('T')[0];
-          if (date > deadlineDate) {
-            break; // Exceeded deadline
-          }
-        }
+        const weekKey = this.getWeekKey(date);
+        const dailyRem = dailyRemainingCapacity[date] ?? 0;
+        const weeklyRem = weeklyRemainingCapacity[weekKey] ?? 0;
 
-        const remaining = dailyRemainingCapacity[date] ?? 0;
-        if (remaining >= task.estimatedMinutes) {
+        if (dailyRem >= task.estimatedMinutes && weeklyRem >= task.estimatedMinutes) {
           dailyRemainingCapacity[date] -= task.estimatedMinutes;
+          weeklyRemainingCapacity[weekKey] -= task.estimatedMinutes;
           scheduledTaskDates.set(task.id, date);
           placements.push({
             taskId: task.id,
             date,
-            reason: `Placed via capacity allocation (remaining ${dailyRemainingCapacity[date]}m)`,
+            reason: `Placed via capacity allocation (daily remaining ${dailyRemainingCapacity[date]}m, weekly remaining ${weeklyRemainingCapacity[weekKey]}m)`,
           });
           placed = true;
           break;
         }
       }
 
-      // Fallback: If day capacity is tight, place in the date with max remaining capacity on or after minDate
       if (!placed) {
-        let bestDate = availableDates.find((d) => d >= minDate) || availableDates[availableDates.length - 1];
-        dailyRemainingCapacity[bestDate] = Math.max(0, (dailyRemainingCapacity[bestDate] || 0) - task.estimatedMinutes);
-        scheduledTaskDates.set(task.id, bestDate);
-        placements.push({
+        unscheduled.push({
           taskId: task.id,
-          date: bestDate,
-          reason: 'Overflow placement (capacity exceeded)',
+          reason: deadlineDate
+            ? `Insufficient daily/weekly capacity before deadline ${deadlineDate}`
+            : 'Insufficient daily/weekly capacity within Arc dates',
         });
       }
     }
 
-    return placements;
+    return { placements, unscheduled };
+  }
+
+  private static getWeekKey(dateStr: string): string {
+    const date = new Date(dateStr + 'T00:00:00Z');
+    const day = date.getUTCDay(); // 0=SUN..6=SAT
+    const diffToMonday = day === 0 ? -6 : 1 - day;
+    date.setUTCDate(date.getUTCDate() + diffToMonday);
+    return date.toISOString().split('T')[0];
   }
 
   private static topologicalSort(tasks: SchedulerTaskInput[]): SchedulerTaskInput[] {
     const taskMap = new Map<string, SchedulerTaskInput>();
+    const inDegree = new Map<string, number>();
+    const dependents = new Map<string, string[]>();
+
     for (const t of tasks) {
       taskMap.set(t.id, t);
-    }
-
-    const visited = new Set<string>();
-    const result: SchedulerTaskInput[] = [];
-
-    function visit(taskId: string, ancestorSet: Set<string>) {
-      if (visited.has(taskId)) return;
-      if (ancestorSet.has(taskId)) {
-        // Cycle detected, break cycle gracefully
-        return;
-      }
-      ancestorSet.add(taskId);
-      const task = taskMap.get(taskId);
-      if (task) {
-        for (const depId of task.dependsOnTaskIds) {
-          if (taskMap.has(depId)) {
-            visit(depId, new Set(ancestorSet));
-          }
-        }
-        visited.add(taskId);
-        result.push(task);
-      }
+      inDegree.set(t.id, 0);
+      dependents.set(t.id, []);
     }
 
     for (const t of tasks) {
-      if (!visited.has(t.id)) {
-        visit(t.id, new Set());
+      for (const depId of t.dependsOnTaskIds) {
+        if (taskMap.has(depId)) {
+          inDegree.set(t.id, (inDegree.get(t.id) || 0) + 1);
+          dependents.get(depId)!.push(t.id);
+        }
+      }
+    }
+
+    const priorityWeights: Record<string, number> = {
+      CRITICAL: 4,
+      HIGH: 3,
+      MEDIUM: 2,
+      LOW: 1,
+    };
+
+    const compareTasks = (a: SchedulerTaskInput, b: SchedulerTaskInput) => {
+      if (a.deadline && !b.deadline) return -1;
+      if (!a.deadline && b.deadline) return 1;
+      if (a.deadline && b.deadline && a.deadline !== b.deadline) {
+        return a.deadline.localeCompare(b.deadline);
+      }
+      return (priorityWeights[b.priority] || 2) - (priorityWeights[a.priority] || 2);
+    };
+
+    const queue: SchedulerTaskInput[] = [];
+    for (const t of tasks) {
+      if (inDegree.get(t.id) === 0) {
+        queue.push(t);
+      }
+    }
+    queue.sort(compareTasks);
+
+    const result: SchedulerTaskInput[] = [];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      result.push(current);
+
+      for (const depTaskId of dependents.get(current.id) || []) {
+        const nextDeg = (inDegree.get(depTaskId) || 1) - 1;
+        inDegree.set(depTaskId, nextDeg);
+        if (nextDeg === 0) {
+          queue.push(taskMap.get(depTaskId)!);
+          queue.sort(compareTasks);
+        }
+      }
+    }
+
+    // Fallback for any cyclic tasks not yet emitted
+    if (result.length < tasks.length) {
+      const seen = new Set(result.map((r) => r.id));
+      for (const t of tasks) {
+        if (!seen.has(t.id)) result.push(t);
       }
     }
 

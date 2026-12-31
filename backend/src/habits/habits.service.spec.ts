@@ -7,6 +7,7 @@ describe('HabitsService', () => {
 
   beforeEach(() => {
     mockPrisma = {
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
       arc: { findUnique: jest.fn().mockResolvedValue({ id: 'arc-1', user_id: 'user-1' }) },
       habit: {
         create: jest.fn().mockResolvedValue({ id: 'habit-1', title: 'Gym' }),
@@ -18,6 +19,7 @@ describe('HabitsService', () => {
       },
       taskRevision: { create: jest.fn() },
       taskEvent: { create: jest.fn() },
+      arcDay: { upsert: jest.fn() },
     };
 
     habitsService = new HabitsService(mockPrisma);

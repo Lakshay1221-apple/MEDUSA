@@ -33,18 +33,32 @@ export class AccountabilityService {
     });
 
     const tasks = await this.prisma.task.findMany({
-      where: { arc_id: arcId },
+      where: { arc_id: arcId, user_id: userId },
       include: { events: true },
     });
 
-    // Find max reschedules on a single task chain
+    // Traverse reschedule chains (rescheduled_from_task_id) with cycle protection
+    const taskMap = new Map(tasks.map((t) => [t.id, t]));
     let maxReschedules = 0;
     for (const t of tasks) {
-      const reschedules = t.events.filter((e) => e.event_type === 'TASK_RESCHEDULED').length;
-      if (reschedules > maxReschedules) maxReschedules = reschedules;
+      let cur: typeof t | undefined = t;
+      const visited = new Set<string>();
+      let chainReschedules = 0;
+
+      while (cur?.rescheduled_from_task_id && !visited.has(cur.id)) {
+        visited.add(cur.id);
+        const prev = taskMap.get(cur.rescheduled_from_task_id);
+        if (!prev) break;
+        chainReschedules++;
+        cur = prev;
+      }
+
+      if (chainReschedules > maxReschedules) {
+        maxReschedules = chainReschedules;
+      }
     }
 
-    // Recent skips count in last 7 days
+    // Recent skips count in last 7 days scoped to this arc
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
     const recentSkips = await this.prisma.taskEvent.count({
@@ -52,6 +66,7 @@ export class AccountabilityService {
         user_id: userId,
         event_type: 'TASK_SKIPPED',
         occurred_at: { gte: sevenDaysAgo },
+        task: { arc_id: arcId },
       },
     });
 
@@ -74,49 +89,74 @@ export class AccountabilityService {
 
     const findings = AccountabilityRuleEngine.evaluate(metrics);
 
-    const savedFindings = [];
-    const assignedTags = [];
+    const { savedFindings, assignedTags, pendingEvents } =
+      await this.prisma.$transaction(async (tx) => {
+        const saved: any[] = [];
+        const tags: any[] = [];
+        const events: Array<{ event: string; payload: Record<string, any> }> = [];
 
-    for (const f of findings) {
-      const finding = await this.prisma.accountabilityFinding.create({
-        data: {
-          user_id: userId,
-          arc_id: arcId,
-          type: f.type,
-          severity: f.severity,
-          facts: JSON.stringify(f.facts),
-          message: f.message,
-        },
-      });
-      savedFindings.push(finding);
-
-      if (f.tagToAssign) {
-        const tag = await this.prisma.accountabilityTag.upsert({
-          where: {
-            user_id_tag: {
+        for (const f of findings) {
+          const serializedFacts = JSON.stringify(f.facts);
+          const existing = await tx.accountabilityFinding.findFirst({
+            where: {
               user_id: userId,
-              tag: f.tagToAssign,
+              arc_id: arcId,
+              type: f.type,
             },
-          },
-          create: {
-            user_id: userId,
-            tag: f.tagToAssign,
-            evidence: JSON.stringify(f.facts),
-            active: true,
-          },
-          update: {
-            active: true,
-            evidence: JSON.stringify(f.facts),
-          },
-        });
-        assignedTags.push(tag);
+            orderBy: { created_at: 'desc' },
+          });
 
-        this.eventEmitter.emit(DOMAIN_EVENTS.TAG_ASSIGNED, {
-          userId,
-          tag: f.tagToAssign,
-          facts: f.facts,
-        });
-      }
+          if (!existing || existing.facts !== serializedFacts) {
+            const finding = await tx.accountabilityFinding.create({
+              data: {
+                user_id: userId,
+                arc_id: arcId,
+                type: f.type,
+                severity: f.severity,
+                facts: serializedFacts,
+                message: f.message,
+              },
+            });
+            saved.push(finding);
+          }
+
+          if (f.tagToAssign) {
+            const tag = await tx.accountabilityTag.upsert({
+              where: {
+                user_id_tag: {
+                  user_id: userId,
+                  tag: f.tagToAssign,
+                },
+              },
+              create: {
+                user_id: userId,
+                tag: f.tagToAssign,
+                evidence: serializedFacts,
+                active: true,
+              },
+              update: {
+                active: true,
+                evidence: serializedFacts,
+              },
+            });
+            tags.push(tag);
+
+            events.push({
+              event: DOMAIN_EVENTS.TAG_ASSIGNED,
+              payload: {
+                userId,
+                tag: f.tagToAssign,
+                facts: f.facts,
+              },
+            });
+          }
+        }
+
+        return { savedFindings: saved, assignedTags: tags, pendingEvents: events };
+      });
+
+    for (const evt of pendingEvents) {
+      this.eventEmitter.emit(evt.event, evt.payload);
     }
 
     return {
@@ -133,6 +173,17 @@ export class AccountabilityService {
   }
 
   async listFindings(userId: string, arcId: string) {
+    const arc = await this.prisma.arc.findUnique({
+      where: { id: arcId },
+      select: { id: true, user_id: true },
+    });
+    if (!arc || arc.user_id !== userId) {
+      throw new ForbiddenException({
+        code: 'FORBIDDEN',
+        message: 'Access to this arc is forbidden',
+      });
+    }
+
     return this.prisma.accountabilityFinding.findMany({
       where: { user_id: userId, arc_id: arcId },
       orderBy: { created_at: 'desc' },

@@ -13,6 +13,7 @@ describe('GithubService', () => {
 
   beforeEach(() => {
     mockPrisma = {
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
       user: {
         update: jest.fn().mockResolvedValue({ id: 'user-1', github_username: 'medusa-dev' }),
         findUnique: jest.fn(),
@@ -20,13 +21,18 @@ describe('GithubService', () => {
       task: {
         findMany: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      arcDay: {
+        upsert: jest.fn(),
       },
     };
     mockConfig = {
       get: jest.fn((key, def) => (key === 'security.encryptionKey' ? encryptionKey : def)),
     };
     mockScoring = {
-      applyScoreDelta: jest.fn(),
+      getGithubVerificationBonus: jest.fn().mockReturnValue(15),
+      applyScoreDelta: jest.fn().mockResolvedValue({ pendingEvents: [] }),
     };
     mockTasks = {
       completeTask: jest.fn(),
@@ -79,11 +85,42 @@ describe('GithubService', () => {
 
     expect(res.hasActivity).toBe(true);
     expect(mockTasks.completeTask).toHaveBeenCalledWith('user-1', 'task-gh');
-    expect(mockPrisma.task.update).toHaveBeenCalledWith({
-      where: { id: 'task-gh' },
+    expect(mockPrisma.task.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: 'task-gh',
+        user_id: 'user-1',
+        verification_status: { not: VerificationStatus.VERIFIED },
+      },
       data: { verification_status: VerificationStatus.VERIFIED },
     });
+    expect(mockScoring.applyScoreDelta).toHaveBeenCalledWith(
+      expect.objectContaining({ delta: 15 }),
+      expect.anything(),
+    );
     expect(res.verifiedTaskIds).toContain('task-gh');
+  });
+
+  it('should not award duplicate GitHub bonus when task is already VERIFIED', async () => {
+    const encrypted = encryptToken('gho_token12345', encryptionKey);
+    mockPrisma.user.findUnique.mockResolvedValue({
+      id: 'user-1',
+      github_username: 'medusa-dev',
+      github_oauth_token_encrypted: encrypted,
+    });
+    mockPrisma.task.findMany.mockResolvedValue([
+      {
+        id: 'task-gh',
+        status: TaskStatus.COMPLETED,
+        verification_type: 'GITHUB_COMMIT',
+        verification_status: VerificationStatus.VERIFIED,
+      },
+    ]);
+    mockPrisma.task.updateMany.mockResolvedValue({ count: 0 });
+
+    const res = await githubService.verifyToday('user-1', 'arc-1', '2026-09-02');
+
+    expect(mockScoring.applyScoreDelta).not.toHaveBeenCalled();
+    expect(res.verifiedTaskIds).toHaveLength(0);
   });
 
   it('should reconcile and flag tasks as UNVERIFIED if manual completion had no GitHub activity', async () => {
