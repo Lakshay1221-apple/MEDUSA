@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
@@ -91,38 +92,59 @@ export class AuthService {
   }
 
   /**
-   * Performs refresh token rotation: validates token, revokes old one, and issues new token pair.
+   * Performs atomic refresh token rotation with reuse detection.
    */
   async refresh(dto: RefreshTokenDto) {
     const tokenHash = hashToken(dto.refresh_token);
 
-    const storedToken = await this.prisma.refreshToken.findUnique({
-      where: { token_hash: tokenHash },
-      include: { user: true },
-    });
-
-    if (!storedToken || storedToken.is_revoked || storedToken.expires_at < new Date()) {
-      throw new UnauthorizedException({
-        code: 'INVALID_REFRESH_TOKEN',
-        message: 'Refresh token is invalid, expired, or has been revoked.',
+    return this.prisma.$transaction(async (tx) => {
+      const storedToken = await tx.refreshToken.findUnique({
+        where: { token_hash: tokenHash },
+        include: { user: true },
       });
-    }
 
-    // Revoke used refresh token (Rotation)
-    await this.prisma.refreshToken.update({
-      where: { id: storedToken.id },
-      data: { is_revoked: true },
+      if (!storedToken || storedToken.expires_at < new Date()) {
+        throw new UnauthorizedException({
+          code: 'INVALID_REFRESH_TOKEN',
+          message: 'Refresh token is invalid, expired, or has been revoked.',
+        });
+      }
+
+      if (storedToken.is_revoked) {
+        // Reuse detected: revoke all active tokens for this user
+        await tx.refreshToken.updateMany({
+          where: { user_id: storedToken.user_id, is_revoked: false },
+          data: { is_revoked: true },
+        });
+        throw new UnauthorizedException({
+          code: 'INVALID_REFRESH_TOKEN',
+          message: 'Refresh token is invalid, expired, or has been revoked.',
+        });
+      }
+
+      const revoked = await tx.refreshToken.updateMany({
+        where: { id: storedToken.id, is_revoked: false },
+        data: { is_revoked: true },
+      });
+
+      if (revoked.count === 0) {
+        throw new UnauthorizedException({
+          code: 'INVALID_REFRESH_TOKEN',
+          message: 'Refresh token is invalid, expired, or has been revoked.',
+        });
+      }
+
+      const tokens = await this.generateTokens(
+        storedToken.user.id,
+        storedToken.user.email,
+        tx,
+      );
+
+      return {
+        user: this.sanitizeUser(storedToken.user),
+        tokens,
+      };
     });
-
-    const tokens = await this.generateTokens(
-      storedToken.user.id,
-      storedToken.user.email,
-    );
-
-    return {
-      user: this.sanitizeUser(storedToken.user),
-      tokens,
-    };
   }
 
   /**
@@ -137,7 +159,12 @@ export class AuthService {
     return { success: true, message: 'Successfully logged out.' };
   }
 
-  private async generateTokens(userId: string, email: string) {
+  private async generateTokens(
+    userId: string,
+    email: string,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const db = tx ?? this.prisma;
     const accessSecret = this.configService.get<string>('jwt.secret');
     if (!accessSecret) {
       throw new Error('JWT_SECRET is not configured');
@@ -161,7 +188,7 @@ export class AuthService {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7); // 7 days
 
-    await this.prisma.refreshToken.create({
+    await db.refreshToken.create({
       data: {
         user_id: userId,
         token_hash: tokenHash,

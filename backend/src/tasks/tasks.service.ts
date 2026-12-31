@@ -53,67 +53,74 @@ export class TasksService {
       });
     }
 
-    const task = await this.prisma.task.create({
-      data: {
-        user_id: userId,
-        arc_id: dto.arc_id,
-        title: dto.title,
-        description: dto.description || null,
-        category_id: dto.category_id,
-        estimated_minutes: dto.estimated_minutes ?? 30,
-        difficulty: dto.difficulty ?? 1,
-        priority: dto.priority ?? 'MEDIUM',
-        scheduled_date: dto.scheduled_date || null,
-        scheduled_start: dto.scheduled_start || null,
-        scheduled_end: dto.scheduled_end || null,
-        deadline: dto.deadline ? new Date(dto.deadline) : null,
-        status: dto.status ?? TaskStatus.BACKLOG,
-        origin: dto.origin ?? TaskOrigin.USER,
-        verification_type: dto.verification_type ?? 'MANUAL',
-        verification_status: VerificationStatus.UNVERIFIED,
-        source_document_id: dto.source_document_id || null,
-        source_section_id: dto.source_section_id || null,
-      },
-    });
+    const task = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.task.create({
+        data: {
+          user_id: userId,
+          arc_id: dto.arc_id,
+          title: dto.title,
+          description: dto.description || null,
+          category_id: dto.category_id,
+          estimated_minutes: dto.estimated_minutes ?? 30,
+          difficulty: dto.difficulty ?? 1,
+          priority: dto.priority ?? 'MEDIUM',
+          scheduled_date: dto.scheduled_date || null,
+          scheduled_start: dto.scheduled_start || null,
+          scheduled_end: dto.scheduled_end || null,
+          deadline: dto.deadline ? new Date(dto.deadline) : null,
+          status: dto.status ?? TaskStatus.BACKLOG,
+          origin: dto.origin ?? TaskOrigin.USER,
+          verification_type: dto.verification_type ?? 'MANUAL',
+          verification_status: VerificationStatus.UNVERIFIED,
+          source_document_id: dto.source_document_id || null,
+          source_section_id: dto.source_section_id || null,
+        },
+      });
 
-    // Handle dependencies if provided
-    if (dto.depends_on_task_ids && dto.depends_on_task_ids.length > 0) {
-      for (const depId of dto.depends_on_task_ids) {
-        await this.prisma.taskDependency.create({
-          data: {
-            task_id: task.id,
-            depends_on_task_id: depId,
-            type: DependencyType.BLOCKING,
-          },
-        });
+      // Handle dependencies if provided
+      if (dto.depends_on_task_ids && dto.depends_on_task_ids.length > 0) {
+        for (const depId of dto.depends_on_task_ids) {
+          await tx.taskDependency.create({
+            data: {
+              task_id: created.id,
+              depends_on_task_id: depId,
+              type: DependencyType.BLOCKING,
+            },
+          });
+        }
       }
-    }
 
-    // Create initial revision v1
-    const revisionActor =
-      dto.origin === TaskOrigin.AI ? ChangeActor.AI : ChangeActor.USER;
-    const revision = await this.taskRevisionsService.createRevision({
-      taskId: task.id,
-      title: task.title,
-      description: task.description,
-      categoryId: task.category_id,
-      estimatedMinutes: task.estimated_minutes,
-      difficulty: task.difficulty,
-      priority: task.priority,
-      changedBy: revisionActor,
-      changeSummary: 'Initial creation',
-    });
+      // Create initial revision v1
+      const revisionActor =
+        dto.origin === TaskOrigin.AI ? ChangeActor.AI : ChangeActor.USER;
+      await this.taskRevisionsService.createRevision(
+        {
+          taskId: created.id,
+          title: created.title,
+          description: created.description,
+          categoryId: created.category_id,
+          estimatedMinutes: created.estimated_minutes,
+          difficulty: created.difficulty,
+          priority: created.priority,
+          changedBy: revisionActor,
+          changeSummary: 'Initial creation',
+        },
+        tx,
+      );
 
-    // Create immutable TaskEvent
-    await this.prisma.taskEvent.create({
-      data: {
-        task_id: task.id,
-        user_id: userId,
-        from_status: null,
-        to_status: task.status,
-        event_type: 'TASK_CREATED',
-        actor: revisionActor,
-      },
+      // Create immutable TaskEvent
+      await tx.taskEvent.create({
+        data: {
+          task_id: created.id,
+          user_id: userId,
+          from_status: null,
+          to_status: created.status,
+          event_type: 'TASK_CREATED',
+          actor: revisionActor,
+        },
+      });
+
+      return created;
     });
 
     this.eventEmitter.emit(DOMAIN_EVENTS.TASK_CREATED, {
@@ -260,7 +267,7 @@ export class TasksService {
   }
 
   /**
-   * Completes a task, triggers authoritative scoring and updates ArcDay.
+   * Completes a task atomically, triggers authoritative scoring and updates ArcDay.
    */
   async completeTask(userId: string, taskId: string, dto?: CompleteTaskDto) {
     const task = await this.getTaskById(userId, taskId);
@@ -275,67 +282,93 @@ export class TasksService {
     assertValidTaskTransition(task.status, TaskStatus.COMPLETED);
 
     const actualMinutes = dto?.actual_minutes ?? task.estimated_minutes;
-
-    const updatedTask = await this.prisma.task.update({
-      where: { id: taskId },
-      data: {
-        status: TaskStatus.COMPLETED,
-        actual_minutes: actualMinutes,
-      },
-    });
-
-    const taskEvent = await this.prisma.taskEvent.create({
-      data: {
-        task_id: taskId,
-        user_id: userId,
-        from_status: task.status,
-        to_status: TaskStatus.COMPLETED,
-        event_type: 'TASK_COMPLETED',
-        actor: ChangeActor.USER,
-        metadata: dto ? JSON.stringify(dto) : undefined,
-      },
-    });
-
-    // Authoritative scoring calculation
     const points = this.scoringService.calculateTaskCompletionPoints(task);
-    const { scoreEvent } = await this.scoringService.applyScoreDelta({
-      userId,
-      arcId: task.arc_id,
-      taskEventId: taskEvent.id,
-      delta: points,
-      reason: `Task completed: ${task.title}`,
-    });
 
-    // Update user stats total_completed
-    await this.prisma.userStats.update({
-      where: { arc_id: task.arc_id },
-      data: {
-        total_completed: { increment: 1 },
-      },
-    });
-
-    // Update ArcDay aggregation if scheduled_date is set
-    if (task.scheduled_date) {
-      await this.prisma.arcDay.upsert({
-        where: {
-          arc_id_date: {
-            arc_id: task.arc_id,
-            date: task.scheduled_date,
+    const { updatedTask, scoreEvent, pendingEvents } =
+      await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.task.updateMany({
+          where: {
+            id: taskId,
+            user_id: userId,
+            status: task.status,
           },
-        },
-        create: {
-          arc_id: task.arc_id,
-          date: task.scheduled_date,
-          completed_tasks: 1,
-          completed_minutes: actualMinutes,
-          score_delta: points,
-        },
-        update: {
-          completed_tasks: { increment: 1 },
-          completed_minutes: { increment: actualMinutes },
-          score_delta: { increment: points },
-        },
+          data: {
+            status: TaskStatus.COMPLETED,
+            actual_minutes: actualMinutes,
+          },
+        });
+
+        if (claimed.count === 0) {
+          throw new BadRequestException({
+            code: 'TASK_ALREADY_COMPLETED',
+            message: 'Task has already been completed or modified.',
+          });
+        }
+
+        const refreshed = await tx.task.findUnique({ where: { id: taskId } });
+
+        const taskEvent = await tx.taskEvent.create({
+          data: {
+            task_id: taskId,
+            user_id: userId,
+            from_status: task.status,
+            to_status: TaskStatus.COMPLETED,
+            event_type: 'TASK_COMPLETED',
+            actor: ChangeActor.USER,
+            metadata: dto ? JSON.stringify(dto) : undefined,
+          },
+        });
+
+        const scoreRes = await this.scoringService.applyScoreDelta(
+          {
+            userId,
+            arcId: task.arc_id,
+            taskEventId: taskEvent.id,
+            delta: points,
+            reason: `Task completed: ${task.title}`,
+          },
+          tx,
+        );
+
+        await tx.userStats.update({
+          where: { arc_id: task.arc_id },
+          data: {
+            total_completed: { increment: 1 },
+          },
+        });
+
+        if (task.scheduled_date) {
+          await tx.arcDay.upsert({
+            where: {
+              arc_id_date: {
+                arc_id: task.arc_id,
+                date: task.scheduled_date,
+              },
+            },
+            create: {
+              arc_id: task.arc_id,
+              date: task.scheduled_date,
+              completed_tasks: 1,
+              completed_minutes: actualMinutes,
+              score_delta: points,
+            },
+            update: {
+              completed_tasks: { increment: 1 },
+              completed_minutes: { increment: actualMinutes },
+              score_delta: { increment: points },
+            },
+          });
+        }
+
+        return {
+          updatedTask: refreshed || { ...task, status: TaskStatus.COMPLETED, actual_minutes: actualMinutes },
+          scoreEvent: scoreRes.scoreEvent,
+          pendingEvents: scoreRes.pendingEvents || [],
+        };
       });
+
+    for (const evt of pendingEvents) {
+      this.eventEmitter.emit(evt.event, evt.payload);
     }
 
     this.eventEmitter.emit(DOMAIN_EVENTS.TASK_COMPLETED, {
@@ -353,7 +386,7 @@ export class TasksService {
   }
 
   /**
-   * Skips a task with exact commitment phrase validation, applies penalty,
+   * Skips a task atomically with exact commitment phrase validation, applies penalty,
    * breaks current streak, and schedules next occurrence for next day.
    */
   async skipTask(userId: string, taskId: string, dto: SkipTaskDto) {
@@ -372,7 +405,6 @@ export class TasksService {
 
     assertValidTaskTransition(task.status, TaskStatus.SKIPPED);
 
-    // Validate reason_code
     if (dto.reason_code === 'OTHER' && (!dto.reason_text || !dto.reason_text.trim())) {
       throw new BadRequestException({
         code: 'MISSING_SKIP_REASON_TEXT',
@@ -380,7 +412,6 @@ export class TasksService {
       });
     }
 
-    // Validate user commitment phrase
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
     });
@@ -397,118 +428,148 @@ export class TasksService {
       });
     }
 
-    // Update original task to SKIPPED
-    const updatedTask = await this.prisma.task.update({
-      where: { id: taskId },
-      data: {
-        status: TaskStatus.SKIPPED,
-      },
-    });
-
-    const taskEvent = await this.prisma.taskEvent.create({
-      data: {
-        task_id: taskId,
-        user_id: userId,
-        from_status: task.status,
-        to_status: TaskStatus.SKIPPED,
-        event_type: 'TASK_SKIPPED',
-        reason_code: dto.reason_code,
-        reason_text: dto.reason_text || null,
-        actor: ChangeActor.USER,
-      },
-    });
-
-    // Apply skip penalty
     const penalty = this.scoringService.getSkipPenalty();
-    const { scoreEvent } = await this.scoringService.applyScoreDelta({
-      userId,
-      arcId: task.arc_id,
-      taskEventId: taskEvent.id,
-      delta: penalty,
-      reason: `Task skipped: ${task.title} (${dto.reason_code})`,
-    });
-
-    // Break streak
-    await this.streaksService.breakStreak(
-      userId,
-      task.arc_id,
-      `Task skipped: ${task.title}`,
-    );
-
-    // Increment skipped count
-    await this.prisma.userStats.update({
-      where: { arc_id: task.arc_id },
-      data: {
-        total_skipped: { increment: 1 },
-      },
-    });
-
-    // Create next occurrence for the next eligible day
     const nextDate = task.scheduled_date
       ? addDaysToDateString(task.scheduled_date, 1)
       : null;
 
-    let nextOccurrence = null;
-    if (nextDate) {
-      nextOccurrence = await this.prisma.task.create({
-        data: {
-          user_id: userId,
-          arc_id: task.arc_id,
-          title: task.title,
-          description: task.description,
-          category_id: task.category_id,
-          estimated_minutes: task.estimated_minutes,
-          difficulty: task.difficulty,
-          priority: task.priority,
-          scheduled_date: nextDate,
-          scheduled_start: task.scheduled_start,
-          scheduled_end: task.scheduled_end,
-          deadline: task.deadline,
-          status: TaskStatus.PENDING,
-          origin: task.origin,
-          user_modified: task.user_modified,
-          verification_type: task.verification_type,
-          verification_status: VerificationStatus.UNVERIFIED,
-          source_document_id: task.source_document_id,
-          source_section_id: task.source_section_id,
-          rescheduled_from_task_id: task.id,
-        },
-      });
-
-      // Copy revisions over
-      await this.taskRevisionsService.createRevision({
-        taskId: nextOccurrence.id,
-        title: nextOccurrence.title,
-        description: nextOccurrence.description,
-        categoryId: nextOccurrence.category_id,
-        estimatedMinutes: nextOccurrence.estimated_minutes,
-        difficulty: nextOccurrence.difficulty,
-        priority: nextOccurrence.priority,
-        changedBy: ChangeActor.SYSTEM,
-        changeSummary: `Automatically rescheduled from skipped task ${task.id}`,
-      });
-    }
-
-    // Update ArcDay skipped count
-    if (task.scheduled_date) {
-      await this.prisma.arcDay.upsert({
-        where: {
-          arc_id_date: {
-            arc_id: task.arc_id,
-            date: task.scheduled_date,
+    const { updatedTask, scoreEvent, nextOccurrence, pendingEvents } =
+      await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.task.updateMany({
+          where: {
+            id: taskId,
+            user_id: userId,
+            status: task.status,
           },
-        },
-        create: {
-          arc_id: task.arc_id,
-          date: task.scheduled_date,
-          skipped_tasks: 1,
-          score_delta: penalty,
-        },
-        update: {
-          skipped_tasks: { increment: 1 },
-          score_delta: { increment: penalty },
-        },
+          data: {
+            status: TaskStatus.SKIPPED,
+          },
+        });
+
+        if (claimed.count === 0) {
+          throw new BadRequestException({
+            code: 'TASK_ALREADY_RESOLVED',
+            message: 'Task has already been resolved or modified.',
+          });
+        }
+
+        const refreshed = await tx.task.findUnique({ where: { id: taskId } });
+
+        const taskEvent = await tx.taskEvent.create({
+          data: {
+            task_id: taskId,
+            user_id: userId,
+            from_status: task.status,
+            to_status: TaskStatus.SKIPPED,
+            event_type: 'TASK_SKIPPED',
+            reason_code: dto.reason_code,
+            reason_text: dto.reason_text || null,
+            actor: ChangeActor.USER,
+          },
+        });
+
+        const scoreRes = await this.scoringService.applyScoreDelta(
+          {
+            userId,
+            arcId: task.arc_id,
+            taskEventId: taskEvent.id,
+            delta: penalty,
+            reason: `Task skipped: ${task.title} (${dto.reason_code})`,
+          },
+          tx,
+        );
+
+        const streakRes = await this.streaksService.breakStreak(
+          userId,
+          task.arc_id,
+          `Task skipped: ${task.title}`,
+          tx,
+        );
+
+        await tx.userStats.update({
+          where: { arc_id: task.arc_id },
+          data: {
+            total_skipped: { increment: 1 },
+          },
+        });
+
+        let createdNext = null;
+        if (nextDate) {
+          createdNext = await tx.task.create({
+            data: {
+              user_id: userId,
+              arc_id: task.arc_id,
+              title: task.title,
+              description: task.description,
+              category_id: task.category_id,
+              estimated_minutes: task.estimated_minutes,
+              difficulty: task.difficulty,
+              priority: task.priority,
+              scheduled_date: nextDate,
+              scheduled_start: task.scheduled_start,
+              scheduled_end: task.scheduled_end,
+              deadline: task.deadline,
+              status: TaskStatus.PENDING,
+              origin: task.origin,
+              user_modified: task.user_modified,
+              verification_type: task.verification_type,
+              verification_status: VerificationStatus.UNVERIFIED,
+              source_document_id: task.source_document_id,
+              source_section_id: task.source_section_id,
+              rescheduled_from_task_id: task.id,
+            },
+          });
+
+          await this.taskRevisionsService.createRevision(
+            {
+              taskId: createdNext.id,
+              title: createdNext.title,
+              description: createdNext.description,
+              categoryId: createdNext.category_id,
+              estimatedMinutes: createdNext.estimated_minutes,
+              difficulty: createdNext.difficulty,
+              priority: createdNext.priority,
+              changedBy: ChangeActor.SYSTEM,
+              changeSummary: `Automatically rescheduled from skipped task ${task.id}`,
+            },
+            tx,
+          );
+        }
+
+        if (task.scheduled_date) {
+          await tx.arcDay.upsert({
+            where: {
+              arc_id_date: {
+                arc_id: task.arc_id,
+                date: task.scheduled_date,
+              },
+            },
+            create: {
+              arc_id: task.arc_id,
+              date: task.scheduled_date,
+              skipped_tasks: 1,
+              score_delta: penalty,
+            },
+            update: {
+              skipped_tasks: { increment: 1 },
+              score_delta: { increment: penalty },
+            },
+          });
+        }
+
+        return {
+          updatedTask: refreshed || { ...task, status: TaskStatus.SKIPPED },
+          scoreEvent: scoreRes.scoreEvent,
+          nextOccurrence: createdNext,
+          pendingEvents: [
+            ...(scoreRes.pendingEvents || []),
+            ...(streakRes?.pendingEvents || []),
+          ],
+        };
       });
+
+    for (const evt of pendingEvents) {
+      this.eventEmitter.emit(evt.event, evt.payload);
     }
 
     this.eventEmitter.emit(DOMAIN_EVENTS.TASK_SKIPPED, {
@@ -528,7 +589,7 @@ export class TasksService {
   }
 
   /**
-   * Permanently abandons a task with penalty and confirmation phrase.
+   * Permanently abandons a task atomically with penalty, streak reset, and ArcDay update.
    */
   async abandonTask(userId: string, taskId: string, dto: AbandonTaskDto) {
     const task = await this.getTaskById(userId, taskId);
@@ -561,40 +622,101 @@ export class TasksService {
       });
     }
 
-    const updatedTask = await this.prisma.task.update({
-      where: { id: taskId },
-      data: {
-        status: TaskStatus.ABANDONED,
-      },
-    });
-
-    const taskEvent = await this.prisma.taskEvent.create({
-      data: {
-        task_id: taskId,
-        user_id: userId,
-        from_status: task.status,
-        to_status: TaskStatus.ABANDONED,
-        event_type: 'TASK_ABANDONED',
-        reason_text: dto.reason,
-        actor: ChangeActor.USER,
-      },
-    });
-
     const penalty = this.scoringService.getAbandonPenalty();
-    const { scoreEvent } = await this.scoringService.applyScoreDelta({
-      userId,
-      arcId: task.arc_id,
-      taskEventId: taskEvent.id,
-      delta: penalty,
-      reason: `Task abandoned: ${task.title} (${dto.reason})`,
-    });
 
-    await this.prisma.userStats.update({
-      where: { arc_id: task.arc_id },
-      data: {
-        total_abandoned: { increment: 1 },
-      },
-    });
+    const { updatedTask, scoreEvent, pendingEvents } =
+      await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.task.updateMany({
+          where: {
+            id: taskId,
+            user_id: userId,
+            status: task.status,
+          },
+          data: {
+            status: TaskStatus.ABANDONED,
+          },
+        });
+
+        if (claimed.count === 0) {
+          throw new BadRequestException({
+            code: 'TASK_ALREADY_RESOLVED',
+            message: 'Task has already been resolved or modified.',
+          });
+        }
+
+        const refreshed = await tx.task.findUnique({ where: { id: taskId } });
+
+        const taskEvent = await tx.taskEvent.create({
+          data: {
+            task_id: taskId,
+            user_id: userId,
+            from_status: task.status,
+            to_status: TaskStatus.ABANDONED,
+            event_type: 'TASK_ABANDONED',
+            reason_text: dto.reason,
+            actor: ChangeActor.USER,
+          },
+        });
+
+        const scoreRes = await this.scoringService.applyScoreDelta(
+          {
+            userId,
+            arcId: task.arc_id,
+            taskEventId: taskEvent.id,
+            delta: penalty,
+            reason: `Task abandoned: ${task.title} (${dto.reason})`,
+          },
+          tx,
+        );
+
+        const streakRes = await this.streaksService.breakStreak(
+          userId,
+          task.arc_id,
+          `Task abandoned: ${task.title}`,
+          tx,
+        );
+
+        await tx.userStats.update({
+          where: { arc_id: task.arc_id },
+          data: {
+            total_abandoned: { increment: 1 },
+          },
+        });
+
+        if (task.scheduled_date) {
+          await tx.arcDay.upsert({
+            where: {
+              arc_id_date: {
+                arc_id: task.arc_id,
+                date: task.scheduled_date,
+              },
+            },
+            create: {
+              arc_id: task.arc_id,
+              date: task.scheduled_date,
+              abandoned_tasks: 1,
+              score_delta: penalty,
+            },
+            update: {
+              abandoned_tasks: { increment: 1 },
+              score_delta: { increment: penalty },
+            },
+          });
+        }
+
+        return {
+          updatedTask: refreshed || { ...task, status: TaskStatus.ABANDONED },
+          scoreEvent: scoreRes.scoreEvent,
+          pendingEvents: [
+            ...(scoreRes.pendingEvents || []),
+            ...(streakRes?.pendingEvents || []),
+          ],
+        };
+      });
+
+    for (const evt of pendingEvents) {
+      this.eventEmitter.emit(evt.event, evt.payload);
+    }
 
     this.eventEmitter.emit(DOMAIN_EVENTS.TASK_ABANDONED, {
       userId,
@@ -611,7 +733,7 @@ export class TasksService {
   }
 
   /**
-   * Reschedules a task to a new date, preserving historical occurrence.
+   * Reschedules a task to a new date atomically, preserving historical occurrence.
    */
   async rescheduleTask(userId: string, taskId: string, dto: RescheduleTaskDto) {
     const task = await this.getTaskById(userId, taskId);
@@ -628,61 +750,78 @@ export class TasksService {
 
     assertValidTaskTransition(task.status, TaskStatus.RESCHEDULED);
 
-    await this.prisma.task.update({
-      where: { id: taskId },
-      data: {
-        status: TaskStatus.RESCHEDULED,
-      },
-    });
+    const newOccurrence = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.task.updateMany({
+        where: {
+          id: taskId,
+          user_id: userId,
+          status: task.status,
+        },
+        data: {
+          status: TaskStatus.RESCHEDULED,
+        },
+      });
 
-    await this.prisma.taskEvent.create({
-      data: {
-        task_id: taskId,
-        user_id: userId,
-        from_status: task.status,
-        to_status: TaskStatus.RESCHEDULED,
-        event_type: 'TASK_RESCHEDULED',
-        reason_text: dto.reason || null,
-        actor: ChangeActor.USER,
-      },
-    });
+      if (claimed.count === 0) {
+        throw new BadRequestException({
+          code: 'TASK_ALREADY_RESOLVED',
+          message: 'Task has already been modified.',
+        });
+      }
 
-    // Create the new occurrence
-    const newOccurrence = await this.prisma.task.create({
-      data: {
-        user_id: userId,
-        arc_id: task.arc_id,
-        title: task.title,
-        description: task.description,
-        category_id: task.category_id,
-        estimated_minutes: task.estimated_minutes,
-        difficulty: task.difficulty,
-        priority: task.priority,
-        scheduled_date: dto.scheduled_date,
-        scheduled_start: dto.scheduled_start || task.scheduled_start,
-        scheduled_end: dto.scheduled_end || task.scheduled_end,
-        deadline: task.deadline,
-        status: TaskStatus.PENDING,
-        origin: task.origin,
-        user_modified: task.user_modified,
-        verification_type: task.verification_type,
-        verification_status: VerificationStatus.UNVERIFIED,
-        source_document_id: task.source_document_id,
-        source_section_id: task.source_section_id,
-        rescheduled_from_task_id: task.id,
-      },
-    });
+      await tx.taskEvent.create({
+        data: {
+          task_id: taskId,
+          user_id: userId,
+          from_status: task.status,
+          to_status: TaskStatus.RESCHEDULED,
+          event_type: 'TASK_RESCHEDULED',
+          reason_text: dto.reason || null,
+          actor: ChangeActor.USER,
+        },
+      });
 
-    await this.taskRevisionsService.createRevision({
-      taskId: newOccurrence.id,
-      title: newOccurrence.title,
-      description: newOccurrence.description,
-      categoryId: newOccurrence.category_id,
-      estimatedMinutes: newOccurrence.estimated_minutes,
-      difficulty: newOccurrence.difficulty,
-      priority: newOccurrence.priority,
-      changedBy: ChangeActor.USER,
-      changeSummary: `Rescheduled from task ${task.id} to ${dto.scheduled_date}`,
+      const created = await tx.task.create({
+        data: {
+          user_id: userId,
+          arc_id: task.arc_id,
+          title: task.title,
+          description: task.description,
+          category_id: task.category_id,
+          estimated_minutes: task.estimated_minutes,
+          difficulty: task.difficulty,
+          priority: task.priority,
+          scheduled_date: dto.scheduled_date,
+          scheduled_start: dto.scheduled_start || task.scheduled_start,
+          scheduled_end: dto.scheduled_end || task.scheduled_end,
+          deadline: task.deadline,
+          status: TaskStatus.PENDING,
+          origin: task.origin,
+          user_modified: task.user_modified,
+          verification_type: task.verification_type,
+          verification_status: VerificationStatus.UNVERIFIED,
+          source_document_id: task.source_document_id,
+          source_section_id: task.source_section_id,
+          rescheduled_from_task_id: task.id,
+        },
+      });
+
+      await this.taskRevisionsService.createRevision(
+        {
+          taskId: created.id,
+          title: created.title,
+          description: created.description,
+          categoryId: created.category_id,
+          estimatedMinutes: created.estimated_minutes,
+          difficulty: created.difficulty,
+          priority: created.priority,
+          changedBy: ChangeActor.USER,
+          changeSummary: `Rescheduled from task ${task.id} to ${dto.scheduled_date}`,
+        },
+        tx,
+      );
+
+      return created;
     });
 
     this.eventEmitter.emit(DOMAIN_EVENTS.TASK_RESCHEDULED, {

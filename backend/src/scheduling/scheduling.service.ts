@@ -134,39 +134,41 @@ export class SchedulingService {
       return plan;
     }
 
-    // Mark prior plans as SUPERSEDED
-    await this.prisma.schedulePlan.updateMany({
-      where: {
-        arc_id: plan.arc_id,
-        status: SchedulePlanStatus.ACCEPTED,
-      },
-      data: { status: SchedulePlanStatus.SUPERSEDED },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      // Mark prior plans as SUPERSEDED
+      await tx.schedulePlan.updateMany({
+        where: {
+          arc_id: plan.arc_id,
+          status: SchedulePlanStatus.ACCEPTED,
+        },
+        data: { status: SchedulePlanStatus.SUPERSEDED },
+      });
 
-    // Mark this plan as ACCEPTED
-    await this.prisma.schedulePlan.update({
-      where: { id: planId },
-      data: { status: SchedulePlanStatus.ACCEPTED },
-    });
+      // Mark this plan as ACCEPTED
+      await tx.schedulePlan.update({
+        where: { id: planId },
+        data: { status: SchedulePlanStatus.ACCEPTED },
+      });
 
-    // Apply scheduled dates to tasks
-    for (const item of plan.items) {
-      await this.prisma.task.update({
-        where: { id: item.task_id },
-        data: {
-          scheduled_date: item.date,
-          scheduled_start: item.start_time,
-          scheduled_end: item.end_time,
-          status: TaskStatus.PENDING,
+      // Apply scheduled dates to tasks
+      for (const item of plan.items) {
+        await tx.task.update({
+          where: { id: item.task_id },
+          data: {
+            scheduled_date: item.date,
+            scheduled_start: item.start_time,
+            scheduled_end: item.end_time,
+            status: TaskStatus.PENDING,
+          },
+        });
+      }
+
+      return tx.schedulePlan.findUnique({
+        where: { id: planId },
+        include: {
+          items: { include: { task: true } },
         },
       });
-    }
-
-    return this.prisma.schedulePlan.findUnique({
-      where: { id: planId },
-      include: {
-        items: { include: { task: true } },
-      },
     });
   }
 
