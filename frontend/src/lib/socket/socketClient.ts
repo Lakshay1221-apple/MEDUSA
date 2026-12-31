@@ -1,4 +1,5 @@
 import type { Socket } from 'socket.io-client';
+import { apiClient } from '../api/client';
 
 const WS_BASE_URL = process.env.NEXT_PUBLIC_WS_URL || 'http://localhost:3000/realtime';
 
@@ -10,16 +11,26 @@ class RealtimeSocketManager {
 
   public async connect(userId?: string, workspaceId?: string) {
     if (typeof window === 'undefined') return;
+    const token = apiClient.getAccessToken();
+    if (!token) return;
 
     if (!this.socket) {
       try {
         const { io } = await import('socket.io-client');
         this.socket = io(WS_BASE_URL, {
+          auth: { token },
           transports: ['websocket', 'polling'],
           autoConnect: true,
           reconnection: true,
           reconnectionAttempts: 10,
           reconnectionDelay: 2000,
+        });
+
+        this.socket.io.on('reconnect_attempt', () => {
+          const latestToken = apiClient.getAccessToken();
+          if (this.socket && latestToken) {
+            this.socket.auth = { token: latestToken };
+          }
         });
 
         this.socket.on('connect', () => {

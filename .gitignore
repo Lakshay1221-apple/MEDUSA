@@ -191,3 +191,5 @@ generated-files/
 # Git
 # -------------------------
 *.orig
+docs/project_rules_v2.md
+1stdoc.md

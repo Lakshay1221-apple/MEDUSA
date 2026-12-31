@@ -101,7 +101,7 @@ export class TasksController {
   }
 
   @Get(':id/revisions')
-  async getRevisions(@Param('id') id: string) {
-    return this.taskRevisionsService.getRevisionHistory(id);
+  async getRevisions(@CurrentUser('id') userId: string, @Param('id') id: string) {
+    return this.taskRevisionsService.getRevisionHistory(userId, id);
   }
 }

@@ -9,8 +9,11 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import { Logger } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import { ConfigService } from '@nestjs/config';
 import { OnEvent } from '@nestjs/event-emitter';
 import { DOMAIN_EVENTS } from '../common/constants/events';
+import { PrismaService } from '../database/prisma.service';
 
 @WebSocketGateway({
   cors: {
@@ -26,8 +29,56 @@ export class RealtimeGateway
 
   private readonly logger = new Logger(RealtimeGateway.name);
 
-  handleConnection(client: Socket) {
-    this.logger.log(`Client connected: ${client.id}`);
+  constructor(
+    private readonly jwtService: JwtService,
+    private readonly configService: ConfigService,
+    private readonly prisma: PrismaService,
+  ) {}
+
+  async handleConnection(client: Socket) {
+    try {
+      const token = this.extractToken(client);
+      if (!token) {
+        this.logger.warn(`Rejected unauthenticated WS connection: ${client.id}`);
+        client.disconnect(true);
+        return;
+      }
+
+      const secret = this.configService.get<string>('jwt.secret');
+      if (!secret) {
+        this.logger.error('JWT secret is not configured for WebSocket authentication');
+        client.disconnect(true);
+        return;
+      }
+
+      const payload = await this.jwtService.verifyAsync<{ sub: string; email?: string }>(
+        token,
+        { secret },
+      );
+
+      if (!payload?.sub) {
+        client.disconnect(true);
+        return;
+      }
+
+      const user = await this.prisma.user.findUnique({
+        where: { id: payload.sub },
+        select: { id: true },
+      });
+
+      if (!user) {
+        this.logger.warn(`Rejected WS connection for unknown user: ${client.id}`);
+        client.disconnect(true);
+        return;
+      }
+
+      client.data.userId = user.id;
+      await client.join(`user:${user.id}`);
+      this.logger.log(`Authenticated WS client connected: ${client.id}`);
+    } catch (error) {
+      this.logger.warn(`Rejected invalid WS token for ${client.id}: ${error.message}`);
+      client.disconnect(true);
+    }
   }
 
   handleDisconnect(client: Socket) {
@@ -35,48 +86,90 @@ export class RealtimeGateway
   }
 
   @SubscribeMessage('join_workspace')
-  handleJoinWorkspace(
+  async handleJoinWorkspace(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { workspaceId: string },
+    @MessageBody() data: { workspaceId?: string },
   ) {
-    if (data?.workspaceId) {
-      client.join(`workspace:${data.workspaceId}`);
-      return { status: 'joined', room: `workspace:${data.workspaceId}` };
+    const authUserId = client.data?.userId as string | undefined;
+    if (!authUserId) {
+      client.disconnect(true);
+      return { status: 'error', message: 'Unauthorized' };
     }
+
+    const workspaceId = data?.workspaceId;
+    if (!workspaceId || typeof workspaceId !== 'string') {
+      return { status: 'error', message: 'Invalid workspace' };
+    }
+
+    const membership = await this.prisma.workspaceMember.findUnique({
+      where: {
+        workspace_id_user_id: {
+          workspace_id: workspaceId,
+          user_id: authUserId,
+        },
+      },
+      select: { id: true },
+    });
+
+    if (!membership) {
+      return { status: 'error', message: 'Forbidden' };
+    }
+
+    await client.join(`workspace:${workspaceId}`);
+    return { status: 'joined', room: `workspace:${workspaceId}` };
   }
 
   @SubscribeMessage('join_user')
-  handleJoinUser(
+  async handleJoinUser(
     @ConnectedSocket() client: Socket,
-    @MessageBody() data: { userId: string },
+    @MessageBody() data: { userId?: string },
   ) {
-    if (data?.userId) {
-      client.join(`user:${data.userId}`);
-      return { status: 'joined', room: `user:${data.userId}` };
+    const authUserId = client.data?.userId as string | undefined;
+    if (!authUserId) {
+      client.disconnect(true);
+      return { status: 'error', message: 'Unauthorized' };
     }
+
+    if (data?.userId && data.userId !== authUserId) {
+      return { status: 'error', message: 'Forbidden' };
+    }
+
+    await client.join(`user:${authUserId}`);
+    return { status: 'joined', room: `user:${authUserId}` };
   }
 
   @OnEvent(DOMAIN_EVENTS.SCORE_UPDATED)
   handleScoreUpdated(payload: any) {
-    if (this.server) {
+    if (this.server && payload?.userId) {
       this.server.to(`user:${payload.userId}`).emit('SCORE_UPDATED', payload);
-      if (payload.arcId) {
-        this.server.emit('SCORE_UPDATED_GLOBAL', payload);
-      }
     }
   }
 
   @OnEvent(DOMAIN_EVENTS.STREAK_MILESTONE)
   handleStreakMilestone(payload: any) {
-    if (this.server) {
+    if (this.server && payload?.userId) {
       this.server.to(`user:${payload.userId}`).emit('STREAK_MILESTONE', payload);
     }
   }
 
   @OnEvent(DOMAIN_EVENTS.ACHIEVEMENT_UNLOCKED)
   handleAchievementUnlocked(payload: any) {
-    if (this.server) {
+    if (this.server && payload?.userId) {
       this.server.to(`user:${payload.userId}`).emit('ACHIEVEMENT_UNLOCKED', payload);
     }
+  }
+
+  private extractToken(client: Socket): string | null {
+    const authToken = client.handshake?.auth?.token;
+    if (typeof authToken === 'string' && authToken.trim().length > 0) {
+      return authToken.replace(/^Bearer\s+/i, '').trim();
+    }
+
+    const headerAuth = client.handshake?.headers?.authorization;
+    if (typeof headerAuth === 'string' && headerAuth.startsWith('Bearer ')) {
+      return headerAuth.slice(7).trim();
+    }
+
+    return null;
   }
 }

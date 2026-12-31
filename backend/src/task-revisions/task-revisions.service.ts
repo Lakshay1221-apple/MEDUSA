@@ -1,5 +1,5 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrismaService } from '../database/prisma.service';
+import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Prisma, PrismaService } from '../database/prisma.service';
 import { ChangeActor, TaskPriority } from '@prisma/client';
 
 export interface CreateRevisionParams {
@@ -70,16 +70,23 @@ export class TaskRevisionsService {
   }
 
   /**
-   * Returns complete history of revisions for a task.
+   * Returns complete history of revisions for a task, enforcing ownership.
    */
-  async getRevisionHistory(taskId: string) {
+  async getRevisionHistory(userId: string, taskId: string) {
     const task = await this.prisma.task.findUnique({
       where: { id: taskId },
+      select: { id: true, user_id: true },
     });
     if (!task) {
       throw new NotFoundException({
         code: 'TASK_NOT_FOUND',
         message: `Task ${taskId} not found`,
+      });
+    }
+    if (task.user_id !== userId) {
+      throw new ForbiddenException({
+        code: 'FORBIDDEN',
+        message: 'You do not own this task',
       });
     }
 

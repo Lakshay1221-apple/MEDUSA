@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DOMAIN_EVENTS } from '../common/constants/events';
@@ -17,6 +17,17 @@ export class AccountabilityService {
    * Analyzes actual behavior data and creates findings & behavioral tags.
    */
   async evaluateUser(userId: string, arcId: string) {
+    const arc = await this.prisma.arc.findUnique({
+      where: { id: arcId },
+      select: { id: true, user_id: true },
+    });
+    if (!arc || arc.user_id !== userId) {
+      throw new ForbiddenException({
+        code: 'FORBIDDEN',
+        message: 'Access to this arc is forbidden',
+      });
+    }
+
     const stats = await this.prisma.userStats.findUnique({
       where: { arc_id: arcId },
     });

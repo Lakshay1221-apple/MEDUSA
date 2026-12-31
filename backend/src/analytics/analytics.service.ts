@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
 import { ActivityService } from '../activity/activity.service';
 import { GitDotMode } from '../activity/gitdot.engine';
@@ -25,8 +25,22 @@ export class AnalyticsService {
       include: { user_stats: true },
     });
 
+    if (!arc) {
+      throw new NotFoundException({
+        code: 'ARC_NOT_FOUND',
+        message: `Arc ${arcId} not found`,
+      });
+    }
+
+    if (arc.user_id !== userId) {
+      throw new ForbiddenException({
+        code: 'FORBIDDEN',
+        message: 'You do not have access to this arc',
+      });
+    }
+
     const tasks = await this.prisma.task.findMany({
-      where: { arc_id: arcId },
+      where: { arc_id: arcId, user_id: userId },
       include: { category: true, events: true },
     });
 
@@ -41,7 +55,11 @@ export class AnalyticsService {
       totalPlanned > 0 ? Math.round((completedTasks / totalPlanned) * 100) : 0;
 
     const focusSessions = await this.prisma.focusSession.findMany({
-      where: { user_id: userId, status: 'COMPLETED' },
+      where: {
+        user_id: userId,
+        status: 'COMPLETED',
+        task: { arc_id: arcId },
+      },
     });
     const deepWorkMinutes = focusSessions.reduce(
       (sum, s) => sum + Math.round(s.duration_seconds / 60),
