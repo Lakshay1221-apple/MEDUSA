@@ -4,10 +4,18 @@ import * as bcrypt from 'bcryptjs';
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16;
 const AUTH_TAG_LENGTH = 16;
+const HEX_64_REGEX = /^[0-9a-fA-F]{64}$/;
+
+export function validateEncryptionKey(secretKeyHex: string): Buffer {
+  if (!secretKeyHex || typeof secretKeyHex !== 'string' || !HEX_64_REGEX.test(secretKeyHex)) {
+    throw new Error('ENCRYPTION_KEY must be a 64-character hexadecimal string (32 bytes)');
+  }
+  return Buffer.from(secretKeyHex, 'hex');
+}
 
 export function encryptToken(token: string, secretKeyHex: string): string {
   if (!token) return '';
-  const key = Buffer.from(secretKeyHex.slice(0, 64).padEnd(64, '0'), 'hex');
+  const key = validateEncryptionKey(secretKeyHex);
   const iv = crypto.randomBytes(IV_LENGTH);
   const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
   
@@ -27,7 +35,7 @@ export function decryptToken(encryptedToken: string, secretKeyHex: string): stri
   }
 
   const [ivHex, authTagHex, encryptedDataHex] = parts;
-  const key = Buffer.from(secretKeyHex.slice(0, 64).padEnd(64, '0'), 'hex');
+  const key = validateEncryptionKey(secretKeyHex);
   const iv = Buffer.from(ivHex, 'hex');
   const authTag = Buffer.from(authTagHex, 'hex');
 

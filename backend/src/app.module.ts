@@ -1,7 +1,7 @@
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { EventEmitterModule } from '@nestjs/event-emitter';
-import configuration from './config/configuration';
+import configuration, { validateEnvironment } from './config/configuration';
 
 import { DatabaseModule } from './database/database.module';
 import { StorageModule } from './storage/storage.module';
@@ -35,6 +35,7 @@ import { WorkersModule } from './workers/workers.module';
     ConfigModule.forRoot({
       isGlobal: true,
       load: [configuration],
+      validate: validateEnvironment,
     }),
     EventEmitterModule.forRoot(),
     DatabaseModule,

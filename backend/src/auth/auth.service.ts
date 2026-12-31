@@ -138,10 +138,10 @@ export class AuthService {
   }
 
   private async generateTokens(userId: string, email: string) {
-    const accessSecret = this.configService.get<string>(
-      'jwt.secret',
-      'medusa_super_secret_jwt_access_key_12345',
-    );
+    const accessSecret = this.configService.get<string>('jwt.secret');
+    if (!accessSecret) {
+      throw new Error('JWT_SECRET is not configured');
+    }
     const accessExpiresIn = this.configService.get<string>(
       'jwt.expiration',
       '15m',

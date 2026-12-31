@@ -1,3 +1,33 @@
+import { validateEncryptionKey } from '../common/utils/crypto';
+
+export function validateEnvironment(config: Record<string, unknown>) {
+  const jwtSecret = config.JWT_SECRET;
+  const jwtRefreshSecret = config.JWT_REFRESH_SECRET;
+  const encryptionKey = config.ENCRYPTION_KEY;
+
+  const errors: string[] = [];
+
+  if (typeof jwtSecret !== 'string' || jwtSecret.trim().length < 16) {
+    errors.push('JWT_SECRET must be set and at least 16 characters');
+  }
+
+  if (typeof jwtRefreshSecret !== 'string' || jwtRefreshSecret.trim().length < 16) {
+    errors.push('JWT_REFRESH_SECRET must be set and at least 16 characters');
+  }
+
+  try {
+    validateEncryptionKey(encryptionKey as string);
+  } catch (err) {
+    errors.push(err.message);
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Configuration validation failed: ${errors.join('; ')}`);
+  }
+
+  return config;
+}
+
 export default () => ({
   port: parseInt(process.env.PORT, 10) || 3000,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -9,13 +39,13 @@ export default () => ({
     url: process.env.REDIS_URL || 'redis://localhost:6379',
   },
   jwt: {
-    secret: process.env.JWT_SECRET || 'medusa_super_secret_jwt_access_key_12345',
+    secret: process.env.JWT_SECRET,
     expiration: process.env.JWT_EXPIRATION || '15m',
-    refreshSecret: process.env.JWT_REFRESH_SECRET || 'medusa_super_secret_jwt_refresh_key_67890',
+    refreshSecret: process.env.JWT_REFRESH_SECRET,
     refreshExpiration: process.env.JWT_REFRESH_EXPIRATION || '7d',
   },
   security: {
-    encryptionKey: process.env.ENCRYPTION_KEY || '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+    encryptionKey: process.env.ENCRYPTION_KEY,
   },
   storage: {
     driver: process.env.STORAGE_DRIVER || 'local',
