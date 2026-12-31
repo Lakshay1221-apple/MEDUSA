@@ -12,6 +12,7 @@ describe('TasksService', () => {
 
   beforeEach(() => {
     mockPrisma = {
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
       arc: { findUnique: jest.fn() },
       user: { findUnique: jest.fn() },
       task: {
@@ -19,9 +20,10 @@ describe('TasksService', () => {
         findUnique: jest.fn(),
         findMany: jest.fn(),
         update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
         delete: jest.fn(),
       },
-      taskEvent: { create: jest.fn() },
+      taskEvent: { create: jest.fn().mockResolvedValue({ id: 'te-1' }) },
       userStats: { update: jest.fn() },
       arcDay: { upsert: jest.fn() },
       taskDependency: { create: jest.fn() },

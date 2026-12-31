@@ -10,6 +10,7 @@ describe('AuthService', () => {
 
   beforeEach(() => {
     mockPrisma = {
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
       user: {
         findUnique: jest.fn(),
         create: jest.fn(),
@@ -18,7 +19,7 @@ describe('AuthService', () => {
         findUnique: jest.fn(),
         create: jest.fn(),
         update: jest.fn(),
-        updateMany: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
     };
     mockJwtService = {
@@ -98,6 +99,42 @@ describe('AuthService', () => {
           password: 'wrongpassword',
         }),
       ).rejects.toThrow(UnauthorizedException);
+    });
+  });
+
+  describe('refresh', () => {
+    it('should reject concurrent refresh when token is already claimed', async () => {
+      mockPrisma.refreshToken.findUnique.mockResolvedValue({
+        id: 'rt-1',
+        user_id: 'user-1',
+        is_revoked: false,
+        expires_at: new Date(Date.now() + 60_000),
+        user: { id: 'user-1', email: 'test@medusa.app' },
+      });
+      mockPrisma.refreshToken.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        authService.refresh({ refresh_token: 'raw-token' }),
+      ).rejects.toThrow(UnauthorizedException);
+    });
+
+    it('should revoke all user tokens when refresh token reuse is detected', async () => {
+      mockPrisma.refreshToken.findUnique.mockResolvedValue({
+        id: 'rt-1',
+        user_id: 'user-1',
+        is_revoked: true,
+        expires_at: new Date(Date.now() + 60_000),
+        user: { id: 'user-1', email: 'test@medusa.app' },
+      });
+
+      await expect(
+        authService.refresh({ refresh_token: 'reused-token' }),
+      ).rejects.toThrow(UnauthorizedException);
+
+      expect(mockPrisma.refreshToken.updateMany).toHaveBeenCalledWith({
+        where: { user_id: 'user-1', is_revoked: false },
+        data: { is_revoked: true },
+      });
     });
   });
 });

@@ -9,6 +9,7 @@ describe('ScoringService', () => {
 
   beforeEach(() => {
     mockPrisma = {
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
       scoreEvent: {
         create: jest.fn().mockResolvedValue({ id: 'event-1', delta: 10 }),
       },

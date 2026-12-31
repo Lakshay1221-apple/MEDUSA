@@ -10,11 +10,14 @@ describe('ArcDaysService', () => {
 
   beforeEach(() => {
     mockPrisma = {
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
       arc: { findUnique: jest.fn().mockResolvedValue({ id: 'arc-1', user_id: 'user-1' }) },
       arcDay: {
         findUnique: jest.fn(),
         create: jest.fn(),
-        upsert: jest.fn().mockResolvedValue({ id: 'day-1', status: 'CLOSED' }),
+        upsert: jest.fn().mockResolvedValue({ id: 'day-1', status: 'OPEN' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn().mockResolvedValue({ id: 'day-1', status: 'CLOSED' }),
       },
       task: {
         findMany: jest.fn(),
@@ -53,8 +56,30 @@ describe('ArcDaysService', () => {
       expect(res.summary.isPerfectDay).toBe(true);
       expect(mockScoring.applyScoreDelta).toHaveBeenCalledWith(
         expect.objectContaining({ delta: 20 }),
+        expect.anything(),
       );
       expect(mockStreaks.recordSuccessfulDay).toHaveBeenCalled();
+    });
+
+    it('should be idempotent when day is already closed (concurrent close-day protection)', async () => {
+      mockPrisma.arcDay.updateMany.mockResolvedValue({ count: 0 });
+      mockPrisma.arcDay.findUnique.mockResolvedValue({
+        id: 'day-1',
+        status: 'CLOSED',
+        planned_tasks: 2,
+        completed_tasks: 2,
+        missed_tasks: 0,
+        skipped_tasks: 0,
+        abandoned_tasks: 0,
+        planned_minutes: 90,
+        completed_minutes: 90,
+        deep_work_minutes: 0,
+      });
+
+      const res = await arcDaysService.closeDay('user-1', 'arc-1', '2026-09-02');
+      expect(res.summary.alreadyClosed).toBe(true);
+      expect(mockScoring.applyScoreDelta).not.toHaveBeenCalled();
+      expect(mockStreaks.recordSuccessfulDay).not.toHaveBeenCalled();
     });
 
     it('should mark leftover PENDING tasks as MISSED and break streak on incomplete day', async () => {

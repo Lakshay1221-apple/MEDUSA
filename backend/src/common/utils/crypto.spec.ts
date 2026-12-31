@@ -1,6 +1,7 @@
 import {
   encryptToken,
   decryptToken,
+  validateEncryptionKey,
   hashPassword,
   comparePassword,
   hashToken,
@@ -37,5 +38,14 @@ describe('CryptoUtils', () => {
     const hash1 = hashToken(token);
     const hash2 = hashToken(token);
     expect(hash1).toBe(hash2);
+  });
+
+  it('should reject invalid encryption keys without silent padding', () => {
+    expect(() => validateEncryptionKey('')).toThrow();
+    expect(() => validateEncryptionKey('short')).toThrow();
+    expect(() => validateEncryptionKey('z'.repeat(64))).toThrow();
+    expect(() => validateEncryptionKey('a'.repeat(63))).toThrow();
+    expect(() => encryptToken('secret-token', 'short')).toThrow();
+    expect(() => decryptToken('aa:bb:cc', 'short')).toThrow();
   });
 });
