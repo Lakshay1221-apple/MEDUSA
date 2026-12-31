@@ -272,6 +272,7 @@ describe('MEDUSA Critical Flows End-to-End Audit Suite', () => {
       expect(firstClose.summary.perfectBonus).toBe(20);
 
       // Second close on already closed day
+      jest.spyOn(prisma.arcDay, 'updateMany').mockResolvedValueOnce({ count: 0 } as any);
       jest.spyOn(prisma.arcDay, 'findUnique').mockResolvedValueOnce({
         id: 'ad-closed',
         status: 'CLOSED',

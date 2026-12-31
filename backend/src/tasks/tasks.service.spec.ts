@@ -243,4 +243,67 @@ describe('TasksService', () => {
       ).rejects.toThrow(BadRequestException);
     });
   });
+
+  describe('abandonTask & concurrency/rollback', () => {
+    it('should abandon task atomically, break streak, and update ArcDay', async () => {
+      mockPrisma.task.findUnique.mockResolvedValue({
+        id: 'task-1',
+        user_id: 'user-1',
+        arc_id: 'arc-1',
+        title: 'Abandonable Task',
+        status: TaskStatus.PENDING,
+        scheduled_date: '2026-09-02',
+      });
+      mockPrisma.user.findUnique.mockResolvedValue({
+        id: 'user-1',
+        commitment_phrase: 'I ACCEPT THE COST',
+      });
+
+      const res = await tasksService.abandonTask('user-1', 'task-1', {
+        reason: 'Obsolete',
+        commitment_phrase: 'I ACCEPT THE COST',
+      });
+
+      expect(res.penalty).toBe(-25);
+      expect(mockStreaks.breakStreak).toHaveBeenCalled();
+      expect(mockPrisma.arcDay.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          update: expect.objectContaining({ abandoned_tasks: { increment: 1 } }),
+        }),
+      );
+    });
+
+    it('should reject concurrent completeTask when atomic updateMany claims 0 rows', async () => {
+      mockPrisma.task.findUnique.mockResolvedValue({
+        id: 'task-1',
+        user_id: 'user-1',
+        arc_id: 'arc-1',
+        status: TaskStatus.PENDING,
+        estimated_minutes: 30,
+        difficulty: 1,
+      });
+      mockPrisma.task.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(tasksService.completeTask('user-1', 'task-1')).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(mockScoring.applyScoreDelta).not.toHaveBeenCalled();
+      expect(mockEventEmitter.emit).not.toHaveBeenCalled();
+    });
+
+    it('should not emit domain events if transaction fails and rolls back', async () => {
+      mockPrisma.task.findUnique.mockResolvedValue({
+        id: 'task-1',
+        user_id: 'user-1',
+        arc_id: 'arc-1',
+        status: TaskStatus.PENDING,
+        estimated_minutes: 30,
+        difficulty: 1,
+      });
+      mockPrisma.userStats.update.mockRejectedValue(new Error('DB failure'));
+
+      await expect(tasksService.completeTask('user-1', 'task-1')).rejects.toThrow('DB failure');
+      expect(mockEventEmitter.emit).not.toHaveBeenCalled();
+    });
+  });
 });
