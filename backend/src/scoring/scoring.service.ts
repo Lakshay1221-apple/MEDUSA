@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { DOMAIN_EVENTS } from '../common/constants/events';
@@ -12,6 +13,11 @@ export interface ScoreCalculationParams {
   delta: number;
   reason: string;
   metadata?: Record<string, any>;
+}
+
+export interface PendingDomainEvent {
+  event: string;
+  payload: Record<string, any>;
 }
 
 @Injectable()
@@ -27,46 +33,68 @@ export class ScoringService {
   /**
    * Authoritative method to apply a score change.
    * Creates an immutable ScoreEvent and updates UserStats atomically.
+   * When called with an external transaction client `tx`, returns pending events
+   * so the caller can emit them only after commit.
    */
-  async applyScoreDelta(params: ScoreCalculationParams) {
+  async applyScoreDelta(
+    params: ScoreCalculationParams,
+    tx?: Prisma.TransactionClient,
+  ) {
     const { userId, arcId, taskEventId, delta, reason, metadata } = params;
 
-    const scoreEvent = await this.prisma.scoreEvent.create({
-      data: {
-        user_id: userId,
-        arc_id: arcId,
-        task_event_id: taskEventId || null,
-        delta,
-        reason,
-        metadata: metadata ? JSON.stringify(metadata) : undefined,
-      },
-    });
+    const execute = async (db: Prisma.TransactionClient) => {
+      const scoreEvent = await db.scoreEvent.create({
+        data: {
+          user_id: userId,
+          arc_id: arcId,
+          task_event_id: taskEventId || null,
+          delta,
+          reason,
+          metadata: metadata ? JSON.stringify(metadata) : undefined,
+        },
+      });
 
-    // Update or create UserStats atomically
-    const stats = await this.prisma.userStats.upsert({
-      where: { arc_id: arcId },
-      create: {
-        user_id: userId,
-        arc_id: arcId,
-        current_score: delta,
-        current_streak: 0,
-        longest_streak: 0,
-      },
-      update: {
-        current_score: { increment: delta },
-      },
-    });
+      const stats = await db.userStats.upsert({
+        where: { arc_id: arcId },
+        create: {
+          user_id: userId,
+          arc_id: arcId,
+          current_score: delta,
+          current_streak: 0,
+          longest_streak: 0,
+        },
+        update: {
+          current_score: { increment: delta },
+        },
+      });
 
-    this.eventEmitter.emit(DOMAIN_EVENTS.SCORE_UPDATED, {
+      return { scoreEvent, stats };
+    };
+
+    const { scoreEvent, stats } = tx
+      ? await execute(tx)
+      : await this.prisma.$transaction(execute);
+
+    const eventPayload = {
       userId,
       arcId,
       delta,
       newScore: stats.current_score,
       reason,
       scoreEventId: scoreEvent.id,
-    });
+    };
 
-    return { scoreEvent, stats };
+    if (!tx) {
+      this.eventEmitter.emit(DOMAIN_EVENTS.SCORE_UPDATED, eventPayload);
+    }
+
+    return {
+      scoreEvent,
+      stats,
+      pendingEvents: tx
+        ? [{ event: DOMAIN_EVENTS.SCORE_UPDATED, payload: eventPayload }]
+        : [],
+    };
   }
 
   /**

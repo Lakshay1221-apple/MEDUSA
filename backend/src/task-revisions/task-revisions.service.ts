@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
-import { Prisma, PrismaService } from '../database/prisma.service';
-import { ChangeActor, TaskPriority } from '@prisma/client';
+import { PrismaService } from '../database/prisma.service';
+import { ChangeActor, Prisma, TaskPriority } from '@prisma/client';
 
 export interface CreateRevisionParams {
   taskId: string;
@@ -21,7 +21,11 @@ export class TaskRevisionsService {
   /**
    * Creates a new versioned revision for a task.
    */
-  async createRevision(params: CreateRevisionParams) {
+  async createRevision(
+    params: CreateRevisionParams,
+    tx?: Prisma.TransactionClient,
+  ) {
+    const db = tx ?? this.prisma;
     const {
       taskId,
       title,
@@ -35,14 +39,14 @@ export class TaskRevisionsService {
     } = params;
 
     // Get latest version number
-    const latestRevision = await this.prisma.taskRevision.findFirst({
+    const latestRevision = await db.taskRevision.findFirst({
       where: { task_id: taskId },
       orderBy: { version: 'desc' },
     });
 
     const nextVersion = latestRevision ? latestRevision.version + 1 : 1;
 
-    const revision = await this.prisma.taskRevision.create({
+    const revision = await db.taskRevision.create({
       data: {
         task_id: taskId,
         version: nextVersion,
@@ -58,7 +62,7 @@ export class TaskRevisionsService {
     });
 
     // Update current_revision_id on the task
-    await this.prisma.task.update({
+    await db.task.update({
       where: { id: taskId },
       data: {
         current_revision_id: revision.id,
