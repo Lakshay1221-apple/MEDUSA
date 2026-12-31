@@ -256,7 +256,6 @@ describe('MEDUSA Critical Flows End-to-End Audit Suite', () => {
   describe('5. Daily Closure & Idempotency', () => {
     it('should close day, award perfect day bonus on 100% completion, and remain idempotent on repeated calls', async () => {
       jest.spyOn(prisma.arc, 'findUnique').mockResolvedValue({ id: 'arc-1', user_id: 'u-1' } as any);
-      jest.spyOn(prisma.arcDay, 'findUnique').mockResolvedValueOnce(null); // not closed yet
       jest.spyOn(prisma.task, 'findMany').mockResolvedValue([
         { id: 't1', status: TaskStatus.COMPLETED, estimated_minutes: 60 },
         { id: 't2', status: TaskStatus.COMPLETED, estimated_minutes: 60 },

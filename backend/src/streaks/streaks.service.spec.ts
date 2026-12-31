@@ -7,6 +7,7 @@ describe('StreaksService', () => {
 
   beforeEach(() => {
     mockPrisma = {
+      $transaction: jest.fn((cb) => cb(mockPrisma)),
       userStats: {
         findUnique: jest.fn(),
         upsert: jest.fn(),

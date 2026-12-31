@@ -26,7 +26,11 @@ describe('AuthService', () => {
       sign: jest.fn().mockReturnValue('mock_access_token'),
     };
     mockConfig = {
-      get: jest.fn((key, def) => def),
+      get: jest.fn((key, def) => {
+        if (key === 'jwt.secret') return 'test_jwt_secret_1234567890';
+        if (key === 'jwt.refreshSecret') return 'test_refresh_secret_1234567890';
+        return def;
+      }),
     };
 
     authService = new AuthService(mockPrisma, mockJwtService, mockConfig);

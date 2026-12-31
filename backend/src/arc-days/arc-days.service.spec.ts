@@ -77,7 +77,7 @@ describe('ArcDaysService', () => {
       });
 
       const res = await arcDaysService.closeDay('user-1', 'arc-1', '2026-09-02');
-      expect(res.summary.alreadyClosed).toBe(true);
+      expect((res.summary as any).alreadyClosed).toBe(true);
       expect(mockScoring.applyScoreDelta).not.toHaveBeenCalled();
       expect(mockStreaks.recordSuccessfulDay).not.toHaveBeenCalled();
     });

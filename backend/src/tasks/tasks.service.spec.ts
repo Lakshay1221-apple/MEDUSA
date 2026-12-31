@@ -88,6 +88,7 @@ describe('TasksService', () => {
           title: 'Study Redis',
           changedBy: ChangeActor.AI,
         }),
+        expect.anything(),
       );
       expect(mockPrisma.taskEvent.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -203,6 +204,7 @@ describe('TasksService', () => {
 
       expect(mockScoring.applyScoreDelta).toHaveBeenCalledWith(
         expect.objectContaining({ delta: -15 }),
+        expect.anything(),
       );
       expect(mockStreaks.breakStreak).toHaveBeenCalled();
       expect(res.penalty).toBe(-15);

@@ -305,8 +305,6 @@ export class TasksService {
           });
         }
 
-        const refreshed = await tx.task.findUnique({ where: { id: taskId } });
-
         const taskEvent = await tx.taskEvent.create({
           data: {
             task_id: taskId,
@@ -361,7 +359,7 @@ export class TasksService {
         }
 
         return {
-          updatedTask: refreshed || { ...task, status: TaskStatus.COMPLETED, actual_minutes: actualMinutes },
+          updatedTask: { ...task, status: TaskStatus.COMPLETED, actual_minutes: actualMinutes },
           scoreEvent: scoreRes.scoreEvent,
           pendingEvents: scoreRes.pendingEvents || [],
         };
@@ -452,8 +450,6 @@ export class TasksService {
             message: 'Task has already been resolved or modified.',
           });
         }
-
-        const refreshed = await tx.task.findUnique({ where: { id: taskId } });
 
         const taskEvent = await tx.taskEvent.create({
           data: {
@@ -558,7 +554,7 @@ export class TasksService {
         }
 
         return {
-          updatedTask: refreshed || { ...task, status: TaskStatus.SKIPPED },
+          updatedTask: { ...task, status: TaskStatus.SKIPPED },
           scoreEvent: scoreRes.scoreEvent,
           nextOccurrence: createdNext,
           pendingEvents: [
@@ -644,8 +640,6 @@ export class TasksService {
           });
         }
 
-        const refreshed = await tx.task.findUnique({ where: { id: taskId } });
-
         const taskEvent = await tx.taskEvent.create({
           data: {
             task_id: taskId,
@@ -705,7 +699,7 @@ export class TasksService {
         }
 
         return {
-          updatedTask: refreshed || { ...task, status: TaskStatus.ABANDONED },
+          updatedTask: { ...task, status: TaskStatus.ABANDONED },
           scoreEvent: scoreRes.scoreEvent,
           pendingEvents: [
             ...(scoreRes.pendingEvents || []),
